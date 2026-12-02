@@ -580,3 +580,17 @@ list `STATUS_ABORTED`, snapshot `aborted`, turn `failed`, native HTTP 401 and no
 synthetic usage model. Existing success histories for the other runtimes passed
 the same gate. Fresh successful Claude inference was blocked by quota on one
 host and invalid saved credentials on another; this is not claimed as a success.
+
+## Session model and reasoning effort (`load_session_model`, 2026-12-02)
+
+`sesskit.load_session_model(session)` returns a frozen `SessionModelInfo(model: str | None, reasoning_level: str | None)` naming the latest effective inference model and configured thinking/reasoning effort recorded in native history for that session.
+
+- Only native records populate these fields; absent or synthetic (`<synthetic>`) values stay `None` and are never estimated or fabricated.
+- Per-runtime native sources:
+  - **Claude**: latest non-synthetic assistant `message.model` and native effort/thinking-level field when recorded.
+  - **Codex**: latest `turn_context.payload.model` and `turn_context.payload.effort` (or `reasoning_effort`).
+  - **OpenCode**: latest assistant row `modelID` (or `model.modelID`) and `variant` / `reasoning` level from SQLite (`message` / `session_message`).
+  - **Pi**: latest `model_change` / assistant `message.model` and `thinking_level_change` (`thinkingLevel`).
+  - **Cursor**: latest native blob/transcript model attribution (`modelName` / `model`); `reasoning_level` stays `None` unless natively recorded.
+  - **Antigravity**: latest native model attribution (`model_name_from_user_input` / `activity_antigravity`); `reasoning_level` stays `None` when already embedded in the model label or absent.
+- Unreadable or missing history returns `SessionModelInfo(None, None)` without raising; list scans stay unaffected.

@@ -65,6 +65,14 @@ class SessionInfo(_SessionInfoRequired, total=False):
 
 
 @dataclass(frozen=True)
+class SessionModelInfo:
+    """Latest native model and reasoning/thinking effort recorded in a session."""
+
+    model: str | None = None
+    reasoning_level: str | None = None
+
+
+@dataclass(frozen=True)
 class Evidence:
     """Origin and optional native location for a normalized claim."""
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.3.17"
+__version__ = "0.3.18"
 
 from sesskit.activity import load_activity, to_v1_dicts
 from sesskit.activity_reader import (
@@ -47,6 +47,7 @@ from sesskit.models import (
     MessageOrigin,
     RelationKind,
     SessionInfo,
+    SessionModelInfo,
     SessionOutcome,
     SessionRelation,
     SkillDetection,
@@ -70,6 +71,7 @@ from sesskit.models import (
 from sesskit.parsers.common import HostExtension
 from sesskit.registry import ConversationLoadError, load_session_conversation, refresh_session
 from sesskit.relations import claude_continuation_target, resolve_continuation, session_relations
+from sesskit.session_model import load_session_model
 from sesskit.skills import (
     SKILLS_SCHEMA_ID,
     SkillSnapshot,
@@ -228,6 +230,7 @@ __all__ = [
     "RuntimeAdapter",
     "ScopeKind",
     "SessionInfo",
+    "SessionModelInfo",
     "SessionOutcome",
     "SessionRelation",
     "SkillDetection",
@@ -275,6 +278,7 @@ __all__ = [
     "load_events",
     "load_performance",
     "load_session_conversation",
+    "load_session_model",
     "load_skills",
     "load_usage",
     "make_performance_record",
