@@ -70,6 +70,9 @@ class SessionModelInfo:
 
     model: str | None = None
     reasoning_level: str | None = None
+    provider: str | None = None
+    model_record_id: str | None = None
+    reasoning_record_id: str | None = None
 
 
 @dataclass(frozen=True)

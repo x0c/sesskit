@@ -44,7 +44,64 @@ class SessionModelTests(unittest.TestCase):
             ]
             path.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
             info = load_session_model({"source": "pi", "path": str(path)})
-            self.assertEqual(info, SessionModelInfo(model="gpt-6.2-sol", reasoning_level="max"))
+            self.assertEqual(info, SessionModelInfo(model="gpt-6.1-terra", reasoning_level="max"))
+
+    def test_pi_preserves_native_provider_for_same_id_and_latest_change(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "pi.jsonl"
+            rows = [
+                {"type": "model_change", "provider": "first", "modelId": "shared"},
+                {"type": "message", "message": {"role": "assistant", "provider": "first", "model": "shared"}},
+                {"type": "model_change", "provider": "second", "modelId": "shared"},
+                {"type": "thinking_level_change", "thinkingLevel": "high"},
+            ]
+            path.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+            info = load_session_model({"source": "pi", "path": str(path)})
+            self.assertEqual(info.model, "shared")
+            self.assertEqual(info.provider, "second")
+            self.assertEqual(info.reasoning_level, "high")
+
+    def test_pi_ignores_selection_on_abandoned_branch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "pi.jsonl"
+            rows = [
+                {"type": "session", "id": "session"},
+                {"type": "model_change", "id": "model_a", "parentId": None, "provider": "one", "modelId": "a"},
+                {"type": "thinking_level_change", "id": "effort_a", "parentId": "model_a", "thinkingLevel": "low"},
+                {"type": "model_change", "id": "model_b", "parentId": "effort_a", "provider": "two", "modelId": "b"},
+                {"type": "thinking_level_change", "id": "effort_b", "parentId": "model_b", "thinkingLevel": "high"},
+                {"type": "message", "id": "branch", "parentId": "effort_a", "message": {"role": "user"}},
+            ]
+            path.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+            info = load_session_model({"source": "pi", "path": str(path)})
+            self.assertEqual(info, SessionModelInfo(
+                model="a", reasoning_level="low", provider="one",
+                model_record_id="model_a", reasoning_record_id="effort_a",
+            ))
+
+    def test_pi_explicit_selection_survives_physical_model_message(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "pi.jsonl"
+            rows = [
+                {"type": "model_change", "provider": "gateway", "modelId": "virtual"},
+                {"type": "message", "message": {"role": "assistant", "provider": "actual", "model": "physical"}},
+            ]
+            path.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+            info = load_session_model({"source": "pi", "path": str(path)})
+            self.assertEqual(info.model, "virtual")
+            self.assertEqual(info.provider, "gateway")
+
+    def test_pi_missing_provider_does_not_inherit_different_models_provider(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "pi.jsonl"
+            rows = [
+                {"type": "model_change", "provider": "first", "modelId": "old"},
+                {"type": "model_change", "modelId": "new"},
+            ]
+            path.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+            info = load_session_model({"source": "pi", "path": str(path)})
+            self.assertEqual(info.model, "new")
+            self.assertIsNone(info.provider)
 
     def test_opencode_reads_model_id_and_variant(self) -> None:
         with tempfile.TemporaryDirectory() as td:

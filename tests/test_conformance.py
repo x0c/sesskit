@@ -158,6 +158,37 @@ def test_done_ignores_stale_unmatched_call_from_earlier_turn():
                 if v.rule == "unknown_stays_unknown"]
 
 
+def test_antigravity_terminal_turn_uses_native_non_system_user_boundary():
+    events = [
+        ActivityEvent(1, "tool_call", NATIVE, name="exec", call_id="old", raw_input={}),
+        ActivityEvent(2, "user_message", NATIVE, text="Next.", origin="human"),
+        ActivityEvent(3, "assistant_message", NATIVE, text="Done."),
+    ]
+    snapshot = ActivitySnapshot("available", tuple(events), SessionOutcome("done", INFERRED))
+    assert any(v.rule == "unknown_stays_unknown" for v in check_outcome(snapshot))
+    assert not [v for v in check_outcome(snapshot, runtime="antigravity") if v.rule == "unknown_stays_unknown"]
+
+
+def test_antigravity_system_input_does_not_end_the_terminal_turn():
+    events = [
+        ActivityEvent(1, "tool_call", NATIVE, name="exec", call_id="open", raw_input={}),
+        ActivityEvent(2, "user_message", NATIVE, text="Internal.", origin="system"),
+        ActivityEvent(3, "assistant_message", NATIVE, text="Done."),
+    ]
+    snapshot = ActivitySnapshot("available", tuple(events), SessionOutcome("done", INFERRED))
+    assert any(v.rule == "unknown_stays_unknown" for v in check_outcome(snapshot, runtime="antigravity"))
+
+
+def test_antigravity_open_call_after_new_user_still_blocks_done():
+    events = [
+        ActivityEvent(1, "user_message", NATIVE, text="Next.", origin="human"),
+        ActivityEvent(2, "tool_call", NATIVE, name="exec", call_id="open", raw_input={}),
+        ActivityEvent(3, "assistant_message", NATIVE, text="Done."),
+    ]
+    snapshot = ActivitySnapshot("available", tuple(events), SessionOutcome("done", INFERRED))
+    assert any(v.rule == "unknown_stays_unknown" for v in check_outcome(snapshot, runtime="antigravity"))
+
+
 def test_done_still_flags_unmatched_call_in_terminal_turn():
     events = [
         ActivityEvent(1, "tool_call", NATIVE, name="bash", call_id="t-1",

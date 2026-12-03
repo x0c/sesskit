@@ -366,15 +366,19 @@ def test_real_history_parity_and_usage(runtime, kwargs, min_ratio):
         assert to_v1_dicts(snapshot) == load_events(session)
         checked += 1
         for event in snapshot.events:
-            if event.type == "assistant_message":
+            if event.type == "assistant_message" and event.error is None:
                 assistant_total += 1
                 if event.usage is not None:
                     with_usage += 1
                     assert event.usage.evidence.origin == "native"
     assert checked > 0
+    # Native API errors may carry synthetic zero usage. They are not successful
+    # inference samples and cannot establish successful-message coverage.
+    if not assistant_total:
+        pytest.skip(f"no successful local {runtime} assistant messages to verify usage")
     # Codex usage is per-turn and only some turns carry a native record;
-    # per-message runtimes must cover nearly every assistant message.
-    assert with_usage / max(assistant_total, 1) > min_ratio
+    # per-message runtimes must cover nearly every successful assistant message.
+    assert with_usage / assistant_total > min_ratio
     if min_ratio == 0.0:
         assert with_usage >= 1
 

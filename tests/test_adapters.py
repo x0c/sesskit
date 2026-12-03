@@ -300,11 +300,21 @@ def test_open_reader_capability_gate(tmp_path):
         get_adapter("kimi").open_reader({"source": "kimi", "path": "", "id": "x"})
 
 
-def test_signature_matches_parser_signature():
-    assert get_adapter("claude").signature() == claude.scan_signature()
-    assert get_adapter("pi").signature() == pi.scan_signature()
-    assert get_adapter("cursor").signature() == cursor.scan_signature()
-    assert get_adapter("antigravity").signature() == antigravity.scan_signature()
+def test_signature_matches_parser_signature(monkeypatch):
+    # Calling live scanners twice races a concurrently written native history.
+    # Verify exact delegation against one controlled scanner result instead.
+    for runtime, parser in (("claude", claude), ("pi", pi), ("cursor", cursor), ("antigravity", antigravity)):
+        signature = object()
+        calls = []
+
+        def scanner(calls=calls, signature=signature):
+            calls.append(True)
+            return signature
+
+        with monkeypatch.context() as patch:
+            patch.setattr(parser, "scan_signature", scanner)
+            assert get_adapter(runtime).signature() is signature
+        assert calls == [True]
 
 
 def test_legacy_test_double_still_works():

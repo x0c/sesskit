@@ -84,41 +84,59 @@ def _load_codex(path: str) -> SessionModelInfo:
 
 
 def _load_pi(path: str) -> SessionModelInfo:
+    from sesskit.parsers.pi import active_entries
+
     model: str | None = None
     effort: str | None = None
+    provider: str | None = None
+    model_record_id: str | None = None
+    reasoning_record_id: str | None = None
+    has_selection = False
+    entries: list[dict[str, Any]] = []
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
             for line in fh:
-                if (
-                    '"model_change"' not in line
-                    and '"thinking_level_change"' not in line
-                    and '"model"' not in line
-                ):
-                    continue
                 try:
                     entry = json.loads(line)
                 except ValueError:
                     continue
                 if not isinstance(entry, dict):
                     continue
-                etype = entry.get("type")
-                if etype == "model_change":
-                    m = _clean_str(entry.get("modelId")) or _clean_str(entry.get("model"))
-                    if m is not None:
-                        model = m
-                elif etype == "thinking_level_change":
-                    ev = _clean_str(entry.get("thinkingLevel")) or _clean_str(entry.get("level"))
-                    if ev is not None:
-                        effort = ev
-                elif etype == "message":
-                    msg = entry.get("message")
-                    if isinstance(msg, dict) and msg.get("role") == "assistant":
-                        m = _clean_str(msg.get("model"))
-                        if m is not None:
-                            model = m
+                # Keep the tree and selection metadata, never transcript bodies.
+                compact = {key: entry[key] for key in (
+                    "type", "id", "parentId", "provider", "modelId", "model", "thinkingLevel", "level",
+                ) if key in entry}
+                msg = entry.get("message")
+                if isinstance(msg, dict):
+                    compact["message"] = {key: msg[key] for key in ("role", "model", "provider") if key in msg}
+                entries.append(compact)
     except OSError:
         return SessionModelInfo()
-    return SessionModelInfo(model=model, reasoning_level=effort)
+    for entry in active_entries(entries):
+        etype = entry.get("type")
+        if etype == "model_change":
+            m = _clean_str(entry.get("modelId")) or _clean_str(entry.get("model"))
+            if m is not None:
+                model = m
+                provider = _clean_str(entry.get("provider"))
+                model_record_id = _clean_str(entry.get("id"))
+                has_selection = True
+        elif etype == "thinking_level_change":
+            ev = _clean_str(entry.get("thinkingLevel")) or _clean_str(entry.get("level"))
+            if ev is not None:
+                effort = ev
+                reasoning_record_id = _clean_str(entry.get("id"))
+        elif etype == "message" and not has_selection:
+            msg = entry.get("message")
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                m = _clean_str(msg.get("model"))
+                if m is not None:
+                    model = m
+                    provider = _clean_str(msg.get("provider"))
+    return SessionModelInfo(
+        model=model, reasoning_level=effort, provider=provider,
+        model_record_id=model_record_id, reasoning_record_id=reasoning_record_id,
+    )
 
 
 def _extract_opencode_msg_model(data: dict[str, Any]) -> tuple[str | None, str | None]:

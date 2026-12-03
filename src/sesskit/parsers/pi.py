@@ -524,6 +524,32 @@ def _read_session_entries(path: str, *, cache_entries: bool = True) -> list[dict
         return entries
 
 
+def active_entries(entries: list[dict]) -> list[dict]:
+    """Return all entries on the current Pi branch, including model transitions.
+
+    Pi v1 messages without tree identifiers fall back to file order.
+    """
+    messages = [item for item in entries if item.get("type") == "message" and isinstance(item.get("message"), dict)]
+    if any(not isinstance(item.get("id"), str) for item in messages):
+        return entries
+    by_id = {str(item["id"]): item for item in entries if isinstance(item.get("id"), str)}
+    leaf = next((item for item in reversed(entries) if isinstance(item.get("id"), str)), None)
+    if leaf is None:
+        return entries
+    path: list[dict] = []
+    seen: set[str] = set()
+    while isinstance(leaf, dict):
+        identifier = str(leaf.get("id") or "")
+        if identifier in seen:
+            break
+        seen.add(identifier)
+        path.append(leaf)
+        parent_id = leaf.get("parentId")
+        leaf = by_id.get(parent_id) if isinstance(parent_id, str) else None
+    path.reverse()
+    return path
+
+
 def active_messages(entries: list[dict]) -> list[dict]:
     """从当前叶子沿 parentId 回溯，避免预览已分叉出去的旧分支。
 
@@ -535,34 +561,10 @@ def active_messages(entries: list[dict]) -> list[dict]:
     沿 parentId 回溯（见 pi-mono ``buildSessionPath``：``leaf ??= entries.at(-1)``）。
     不能用 timestamp 挑叶子：时钟回拨时会错进旧分支。
     """
-    messages = [
-        item for item in entries
+    return [
+        item for item in active_entries(entries)
         if item.get("type") == "message" and isinstance(item.get("message"), dict)
     ]
-    if not messages:
-        return []
-    if any(not isinstance(item.get("id"), str) for item in messages):
-        return messages
-    by_id = {str(item["id"]): item for item in entries if isinstance(item.get("id"), str)}
-    leaf: dict | None = None
-    if entries:
-        last = entries[-1]
-        if isinstance(last, dict) and isinstance(last.get("id"), str) and last["id"] in by_id:
-            leaf = by_id[str(last["id"])]
-    if leaf is None:
-        for item in reversed(entries):
-            if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"] in by_id:
-                leaf = by_id[str(item["id"])]
-                break
-    if leaf is None:
-        return messages
-    path: list[dict] = []
-    while isinstance(leaf, dict):
-        path.append(leaf)
-        parent_id = leaf.get("parentId")
-        leaf = by_id.get(parent_id) if isinstance(parent_id, str) else None
-    path.reverse()
-    return [item for item in path if item.get("type") == "message" and isinstance(item.get("message"), dict)]
 
 
 def _has_assistant_output(content: object) -> bool:

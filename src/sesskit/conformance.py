@@ -159,7 +159,7 @@ def check_evidence(events: Sequence[Any]) -> list[Violation]:
     return violations
 
 
-def check_outcome(snapshot: ActivitySnapshot) -> list[Violation]:
+def check_outcome(snapshot: ActivitySnapshot, *, runtime: str = "") -> list[Violation]:
     """Unknown stays unknown; outcome and error stay consistent."""
     violations: list[Violation] = []
     if snapshot.state != "available":
@@ -182,13 +182,22 @@ def check_outcome(snapshot: ActivitySnapshot) -> list[Violation]:
         # stamp native turn ids (Codex); without them the whole history
         # stays in scope. Unstamped tool events stay in scope as well.
         terminal_turn = getattr(events[-1], "turn_id", None)
-        scoped = [
-            e for e in _iter_typed(events)
-            if terminal_turn is None
-            or getattr(e, "turn_id", None) == terminal_turn
-            or (getattr(e, "turn_id", None) is None
-                and e.type in {"tool_call", "tool_result"})
-        ]
+        if terminal_turn is None and runtime == "antigravity":
+            # AntigravityTurnTracker resets foreground tool calls on a real
+            # non-system USER_INPUT; system inputs do not start a new turn.
+            boundary = max((
+                index for index, event in enumerate(events)
+                if event.type == "user_message" and event.origin != "system"
+            ), default=0)
+            scoped = list(_iter_typed(events[boundary:]))
+        else:
+            scoped = [
+                e for e in _iter_typed(events)
+                if terminal_turn is None
+                or getattr(e, "turn_id", None) == terminal_turn
+                or (getattr(e, "turn_id", None) is None
+                    and e.type in {"tool_call", "tool_result"})
+            ]
         issued = {e.call_id for e in scoped
                   if e.type == "tool_call" and e.call_id}
         answered = {e.call_id for e in scoped
@@ -360,7 +369,7 @@ def run_conformance(
         violations.extend(check_seq(typed))
         violations.extend(check_pairing(typed))
         violations.extend(check_evidence(typed))
-        violations.extend(check_outcome(snapshot))
+        violations.extend(check_outcome(snapshot, runtime=runtime))
         violations.extend(check_skills(snapshot))
         if compare_views:
             violations.extend(check_v1_parity(snapshot, v1_events))
