@@ -1,0 +1,14 @@
+[package]
+name = "sesskit-core"
+version = "0.3.19"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "Pure-Rust core library for reading, parsing, and analyzing local coding-agent sessions"
+repository = "https://github.com/x0c/sesskit"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sesskit-stats = { path = "../sesskit-stats" }
+time = { version = "0.3", features = ["parsing", "formatting", "local-offset"] }

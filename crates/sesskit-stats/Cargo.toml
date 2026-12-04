@@ -15,12 +15,6 @@ memchr = "2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 time = { version = "0.3", features = ["parsing", "formatting", "local-offset"] }
 
-[profile.release]
-lto = "thin"
-codegen-units = 1
-panic = "abort"
-strip = true
-
 [[bin]]
 name = "sesskit-stats"
 path = "src/bin/sesskit-stats.rs"

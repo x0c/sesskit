@@ -286,3 +286,40 @@ Rust core and PyO3 bindings, with exact `SESSKIT_NATIVE=0` Python fallback parit
   populates the exact same `loop_count`. `pi` and `antigravity` reuse their already-parsed
   in-memory rows on the Python listing path while sharing exact parity with Rust `loops.rs`
   and `SessionStats.loop_count` (`--full`).
+
+## Full Rust rewrite and Python retirement (adopted 2026-12-04)
+
+Owner direction (2026-12-04): advance SessKit from selective native acceleration to a complete Rust rewrite whose ultimate goal is retiring the Python implementation and runtime dependency (`src/sesskit/`, `pyproject.toml`, `crates/sesskit-python`).
+
+### Target workspace layout
+
+During transition, the repository root `Cargo.toml` acts as both the Cargo workspace manifest and the `sesskit-python` package manifest so existing Maturin/CI/wheel builds stay green until cutover:
+
+- `crates/sesskit-core`: pure-Rust library crate owning normalized models, JSON envelopes, exit codes, safe atomic output paths, time-bound parsing, L2 cache, runtime registry, and all 7 runtime parsers (`claude`, `codex`, `opencode`, `pi`, `antigravity`, `cursor`, `kimi`), plus activity/transcript, usage, performance, stats, skills, and streaming engines.
+- `crates/sesskit-cli`: standalone `sesskit` native binary (`clap`-based CLI) matching the existing 14-subcommand surface (`list`, `search`, `show`, `export`, `usage`, `performance`, `stats`, `skills`, `share`, `stream`, `verify`, `version`, `upgrade`, `describe`) and JSON envelopes/exit codes.
+- `crates/sesskit-stats`: existing multi-core windowed stats & streaming primitives; gradually consolidated into or re-exported by `sesskit-core` without breaking existing `sesskit-stats` callers.
+- `crates/sesskit-python`: transitional PyO3 bridge kept only while Python remains the differential oracle; deleted at final cutover.
+
+### Incremental milestones and parity gates
+
+1. **M1 — Workspace, `sesskit-core` foundation, `sesskit-cli` binary & parity harness:**
+   - Establish root Cargo workspace (`sesskit-core`, `sesskit-cli`, `sesskit-stats`, root `sesskit-python`).
+   - Implement core envelope/exit-code/error contract, time-bound parser, atomic write safety, and `sesskit-core` stats/interval math (`active_intervals`, `clip_interval_to_window`, `union_seconds`, `summarize_session`, `rollup_projects`).
+   - Ship the standalone `sesskit` Rust binary with `version`, `describe`, and `stats` (backed by native `sesskit-stats` collection + parity-checked `sesskit.stats/v1` ledger output), verified by an automated black-box CLI parity harness against Python `sesskit`.
+2. **M2 — Runtime parsers & core snapshot commands (`list`, `search`, `show`, `export`):**
+   - Port all 7 runtime parsers (`claude`, `codex`, `opencode`, `pi`, `antigravity`, `cursor`, `kimi`) and L2 session cache into `sesskit-core`.
+   - Gate each runtime on differential parity against the 78 Python test files plus real-history live verification (`status_tag`, `last_agent_msg`, `load_events`, abnormal endings).
+3. **M3 — Typed activity, turns, model evidence, skills & verification (`share`, `skills`, `verify`):**
+   - Port unified transcript/activity projection, turn boundaries, model selection evidence, skill invocation normalization, and `verify` conformance checks.
+4. **M4 — Usage, performance, streaming & self-upgrade (`usage`, `performance`, `stream`, `upgrade`):**
+   - Port native usage/cost, performance/throughput adapters, read-only JSONL streaming with history degradation, and native binary self-upgrade.
+5. **M5 — Python retirement & standalone release cutover:**
+   - Replace `pip`/wheel distribution with standalone prebuilt Rust binaries (macOS ARM64/x86_64, Linux ARM64/x86_64, Windows) via GitHub Releases / Homebrew / `cargo`.
+   - Remove `src/sesskit/`, `pyproject.toml`, `crates/sesskit-python`, and convert root `Cargo.toml` into a pure virtual workspace.
+
+### Non-negotiable invariants during rewrite
+
+- Keep existing Python tests, Maturin native wheel builds, and `cargo test --locked --manifest-path crates/sesskit-stats/Cargo.toml` passing at every milestone until M5.
+- Every migrated command must pass black-box JSON envelope, exit code, and error-path parity against the Python CLI before being marked complete.
+- Never silently drop abnormal endings or map error-bearing completion markers to `STATUS_DONE`.
+

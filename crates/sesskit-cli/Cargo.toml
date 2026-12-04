@@ -1,0 +1,18 @@
+[package]
+name = "sesskit-cli"
+version = "0.3.19"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "Standalone Rust CLI for SessKit"
+repository = "https://github.com/x0c/sesskit"
+
+[[bin]]
+name = "sesskit"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde_json = "1"
+sesskit-core = { path = "../sesskit-core" }
+sesskit-stats = { path = "../sesskit-stats" }

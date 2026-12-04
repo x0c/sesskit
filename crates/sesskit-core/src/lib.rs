@@ -1,0 +1,17 @@
+//! Pure-Rust core library for SessKit.
+//!
+//! Owns normalized envelopes, time bounds, safe atomic output, windowed stats
+//! aggregation, runtime/command descriptors, and (across subsequent milestones)
+//! all seven runtime parsers and CLI command engines.
+
+pub mod describe;
+pub mod envelope;
+pub mod paths;
+pub mod stats;
+pub mod timeutil;
+
+pub use envelope::{
+    err, ok, render_json, ApiError, Envelope, ErrorBody, Meta, API_VERSION, EXIT_AMBIGUOUS,
+    EXIT_ERROR, EXIT_NOT_FOUND, EXIT_OK, EXIT_USAGE, TOOL_VERSION,
+};
+pub use sesskit_stats;
