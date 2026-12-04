@@ -4,8 +4,11 @@
 //! aggregation, runtime/command descriptors, and (across subsequent milestones)
 //! all seven runtime parsers and CLI command engines.
 
+pub mod commands;
 pub mod describe;
 pub mod envelope;
+pub mod models;
+pub mod parsers;
 pub mod paths;
 pub mod stats;
 pub mod timeutil;

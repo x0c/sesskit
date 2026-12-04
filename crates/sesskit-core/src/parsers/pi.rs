@@ -1,0 +1,379 @@
+//! Pi coding agent parser (`~/.pi/agent/sessions/<cwd-slug>/<time>_<id>.jsonl`).
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use rayon::prelude::*;
+use serde_json::Value;
+use sesskit_stats::jsonl;
+
+use crate::envelope::ApiError;
+use crate::models::{
+    clip_chars, display_cwd, effective_session_time, ConversationMessage, SessionInfo,
+    EXCERPT_LIMIT, STATUS_ABORTED, STATUS_DONE, STATUS_NONE, STATUS_PENDING,
+};
+use crate::parsers::{
+    collect_jsonl_files, cwd_exists, env_dir, parse_json_timestamp, RuntimeParser, ScanOptions,
+};
+use crate::timeutil::format_message_time;
+
+pub struct PiParser;
+
+fn sessions_root(home: &Path) -> PathBuf {
+    env_dir("PI_CODING_AGENT_SESSION_DIR").unwrap_or_else(|| {
+        env_dir("PI_CODING_AGENT_DIR")
+            .unwrap_or_else(|| home.join(".pi").join("agent"))
+            .join("sessions")
+    })
+}
+
+fn extract_content_text(content: Option<&Value>) -> String {
+    let Some(val) = content else {
+        return String::new();
+    };
+    if let Some(s) = val.as_str() {
+        return s.trim().to_string();
+    }
+    if let Some(arr) = val.as_array() {
+        let mut parts: Vec<String> = Vec::new();
+        for block in arr {
+            if let Some(obj) = block.as_object() {
+                if obj.get("type").and_then(Value::as_str) == Some("text") {
+                    if let Some(t) = obj.get("text").and_then(Value::as_str) {
+                        let trimmed = t.trim();
+                        if !trimmed.is_empty() {
+                            parts.push(trimmed.to_string());
+                        }
+                    }
+                }
+            } else if let Some(s) = block.as_str() {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    parts.push(trimmed.to_string());
+                }
+            }
+        }
+        return parts.join("\n").trim().to_string();
+    }
+    String::new()
+}
+
+/// Strip Pi `<skill ...>...</skill>` injected preamble blocks from user text.
+fn strip_skill_blocks(text: &str) -> String {
+    let mut rest = text.trim();
+    while rest.starts_with("<skill") {
+        let Some(end_idx) = rest.find("</skill>") else {
+            break;
+        };
+        rest = rest[end_idx + "</skill>".len()..].trim();
+    }
+    rest.to_string()
+}
+
+fn user_message_text(content: Option<&Value>) -> String {
+    let raw = extract_content_text(content);
+    if raw.is_empty() {
+        return raw;
+    }
+    strip_skill_blocks(&raw)
+}
+
+fn parse_entries(bytes: &[u8]) -> Vec<Value> {
+    jsonl::lines(bytes, 0)
+        .filter_map(jsonl::parse)
+        .filter(Value::is_object)
+        .collect()
+}
+
+/// Follow `parentId` from the last id-bearing entry to the root; fall back to flat order for v1 files.
+fn active_messages<'a>(entries: &'a [Value]) -> Vec<&'a Value> {
+    let mut by_id: HashMap<&'a str, &'a Value> = HashMap::new();
+    let mut last_id: Option<&'a str> = None;
+    let mut all_msgs_have_id = true;
+
+    for item in entries {
+        let kind = item.get("type").and_then(Value::as_str);
+        let id = item.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
+        if let Some(id_str) = id {
+            by_id.insert(id_str, item);
+            last_id = Some(id_str);
+        } else if kind == Some("message") {
+            all_msgs_have_id = false;
+        }
+    }
+
+    if !all_msgs_have_id || last_id.is_none() {
+        return entries
+            .iter()
+            .filter(|e| e.get("type").and_then(Value::as_str) == Some("message"))
+            .filter(|e| e.get("message").is_some_and(Value::is_object))
+            .collect();
+    }
+
+    let mut branch: Vec<&'a Value> = Vec::new();
+    let mut seen: HashSet<&'a str> = HashSet::new();
+    let mut cur = last_id;
+    while let Some(id) = cur {
+        if !seen.insert(id) {
+            break;
+        }
+        let Some(&entry) = by_id.get(id) else {
+            break;
+        };
+        if entry.get("type").and_then(Value::as_str) == Some("message")
+            && entry.get("message").is_some_and(Value::is_object)
+        {
+            branch.push(entry);
+        }
+        cur = entry
+            .get("parentId")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty() && by_id.contains_key(p));
+    }
+    branch.reverse();
+    branch
+}
+
+fn parse_session_file(
+    path: &Path,
+    file_mtime: f64,
+    size_bytes: u64,
+    opts: &ScanOptions,
+) -> Option<SessionInfo> {
+    let bytes = std::fs::read(path).ok()?;
+    let entries = parse_entries(&bytes);
+    let header = entries.first()?;
+    if header.get("type").and_then(Value::as_str) != Some("session") {
+        return None;
+    }
+    let session_id = header
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let cwd = header
+        .get("cwd")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if !opts.include_missing_cwd && !cwd_exists(&cwd) {
+        return None;
+    }
+
+    let branch = active_messages(&entries);
+    let mut first_user = String::new();
+    let mut last_user = String::new();
+    let mut last_agent = String::new();
+    let mut last_user_pos: isize = -1;
+    let mut last_text_agent_pos: isize = -1;
+    let mut newest_assistant_pos: isize = -1;
+    let mut newest_content_pos: isize = -1;
+    let mut error_placeholder: Option<(isize, String)> = None;
+    let mut last_role: Option<&str> = None;
+    let mut last_stop_reason: Option<String> = None;
+    let mut last_assistant_has_text = false;
+    let mut event_time: Option<f64> = None;
+
+    for (idx, item) in branch.iter().enumerate() {
+        let pos = idx as isize;
+        let msg = item.get("message")?;
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        if let Some(ts) = parse_json_timestamp(item.get("timestamp"))
+            .or_else(|| parse_json_timestamp(msg.get("timestamp")))
+        {
+            event_time = Some(event_time.map_or(ts, |cur| cur.max(ts)));
+        }
+
+        if role == "user" {
+            let text = user_message_text(msg.get("content"));
+            if !text.is_empty() {
+                if first_user.is_empty() {
+                    first_user = text.clone();
+                }
+                last_user = text;
+                last_user_pos = pos;
+                newest_content_pos = pos;
+            }
+            last_role = Some("user");
+        } else if role == "assistant" {
+            newest_assistant_pos = pos;
+            let text = extract_content_text(msg.get("content"));
+            let stop_reason = msg
+                .get("stopReason")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let error_msg = msg
+                .get("errorMessage")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            if !text.is_empty() {
+                last_agent = text;
+                last_text_agent_pos = pos;
+                newest_content_pos = pos;
+                last_assistant_has_text = true;
+            } else {
+                last_assistant_has_text = false;
+                if let Some(err_txt) = error_msg {
+                    error_placeholder = Some((pos, err_txt));
+                }
+            }
+            last_role = Some("assistant");
+            last_stop_reason = stop_reason;
+        }
+    }
+
+    if first_user.is_empty() {
+        return None;
+    }
+
+    let mut last_agent_pos = last_text_agent_pos;
+    if let Some((err_pos, err_text)) = error_placeholder {
+        if err_pos == newest_assistant_pos && err_pos > newest_content_pos {
+            last_agent = err_text;
+            last_agent_pos = err_pos;
+        }
+    }
+
+    let last_msg_role = if last_user_pos > last_agent_pos {
+        Some("user".to_string())
+    } else if last_agent_pos > last_user_pos {
+        Some("assistant".to_string())
+    } else {
+        None
+    };
+
+    let native_title = entries.iter().find_map(|item| {
+        if item.get("type").and_then(Value::as_str) == Some("session_info") {
+            item.get("name")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        }
+    });
+
+    let status_tag = match last_stop_reason.as_deref() {
+        Some("error" | "aborted") => STATUS_ABORTED,
+        _ if last_role == Some("user") => STATUS_PENDING,
+        Some("stop") if last_role == Some("assistant") && last_assistant_has_text => STATUS_DONE,
+        _ => STATUS_NONE,
+    };
+
+    let (mtime, time_source) = effective_session_time(file_mtime, event_time);
+    let short_id: String = session_id.chars().take(12).collect();
+    let fallback_title: String = native_title
+        .as_deref()
+        .unwrap_or(&first_user)
+        .chars()
+        .take(60)
+        .collect();
+    let loop_count = sesskit_stats::loops::pi_from_bytes(&bytes).ok().flatten();
+
+    Some(SessionInfo {
+        source: "pi".to_string(),
+        id: session_id,
+        short_id,
+        cwd_display: display_cwd(&cwd, &opts.home),
+        cwd,
+        mtime,
+        display_time: format_message_time(mtime),
+        time_source: time_source.to_string(),
+        event_time,
+        file_mtime,
+        size_bytes,
+        size_kb: size_bytes as f64 / 1024.0,
+        native_title,
+        fallback_title,
+        status_tag: status_tag.to_string(),
+        live: false,
+        pid: None,
+        first_user_msg: clip_chars(&first_user, EXCERPT_LIMIT),
+        last_user_msg: clip_chars(&last_user, EXCERPT_LIMIT),
+        last_agent_msg: clip_chars(&last_agent, EXCERPT_LIMIT),
+        last_msg_role,
+        path: path.to_string_lossy().to_string(),
+        loop_count,
+    })
+}
+
+impl RuntimeParser for PiParser {
+    fn id(&self) -> &'static str {
+        "pi"
+    }
+
+    fn scan_sessions(&self, opts: &ScanOptions) -> Result<Vec<SessionInfo>, String> {
+        let root = sessions_root(&opts.home);
+        let mut files = Vec::new();
+        collect_jsonl_files(&root, 2, &mut files);
+        files.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let scan_cap = opts.limit.saturating_mul(4).max(40);
+        let candidates = &files[..files.len().min(scan_cap)];
+
+        let mut sessions: Vec<SessionInfo> = candidates
+            .par_iter()
+            .filter_map(|(path, mtime, size)| parse_session_file(path, *mtime, *size, opts))
+            .collect();
+
+        sessions.sort_by(|a, b| b.mtime.total_cmp(&a.mtime));
+        sessions.truncate(opts.limit);
+        Ok(sessions)
+    }
+
+    fn load_conversation(
+        &self,
+        session: &SessionInfo,
+        include_errors: bool,
+    ) -> Result<Vec<ConversationMessage>, ApiError> {
+        let bytes = std::fs::read(&session.path).map_err(|e| {
+            ApiError::not_found(format!(
+                "cannot read Pi session history {}: {e}",
+                session.path
+            ))
+        })?;
+        let entries = parse_entries(&bytes);
+        let branch = active_messages(&entries);
+        let mut result = Vec::new();
+
+        for item in branch {
+            let Some(msg) = item.get("message") else {
+                continue;
+            };
+            let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+            let mut text = if role == "user" {
+                user_message_text(msg.get("content"))
+            } else if role == "assistant" {
+                extract_content_text(msg.get("content"))
+            } else {
+                continue;
+            };
+
+            if role == "assistant" && text.is_empty() && include_errors {
+                if let Some(err_txt) = msg
+                    .get("errorMessage")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    text = err_txt.to_string();
+                }
+            }
+            if text.is_empty() {
+                continue;
+            }
+            let ts = parse_json_timestamp(item.get("timestamp"))
+                .or_else(|| parse_json_timestamp(msg.get("timestamp")));
+            let role_static = if role == "user" { "user" } else { "assistant" };
+            result.push(ConversationMessage {
+                role: role_static,
+                text,
+                timestamp: ts,
+            });
+        }
+        Ok(result)
+    }
+}

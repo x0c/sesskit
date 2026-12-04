@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
+use sesskit_core::commands::{run_list, run_search, run_show, ListQuery, SearchQuery, ShowQuery};
 use sesskit_core::describe::{describe_all, describe_command};
 use sesskit_core::stats::{build_stats_ledger, StatsGroupBy, StatsQuery};
 use sesskit_core::timeutil::parse_time_bound;
@@ -28,20 +29,11 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// List recent local agent sessions as structured JSON
-    List {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        _rest: Vec<String>,
-    },
+    List(ListArgs),
     /// Search sessions by keywords in titles/previews (optional --deep full text)
-    Search {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        _rest: Vec<String>,
-    },
+    Search(SearchArgs),
     /// Show one session plus plain-text conversation messages
-    Show {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        _rest: Vec<String>,
-    },
+    Show(ShowArgs),
     /// Export full plain-text conversations in a time range
     Export {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -88,6 +80,115 @@ enum Commands {
     },
     /// Machine-readable command/argument descriptions
     Describe(DescribeArgs),
+}
+
+#[derive(Debug, Args)]
+struct ListArgs {
+    /// Limit to one runtime (e.g. claude, codex, pi)
+    #[arg(long)]
+    runtime: Option<String>,
+    /// Filter by status (done, pending, aborted, unknown)
+    #[arg(long)]
+    status: Option<String>,
+    /// Substring filter on session cwd
+    #[arg(long)]
+    cwd: Option<String>,
+    /// Only return live sessions
+    #[arg(long)]
+    live: bool,
+    /// Per-runtime scan depth (default 50)
+    #[arg(long, default_value_t = 50)]
+    limit: usize,
+    /// Return at most N sessions after sorting
+    #[arg(long)]
+    top: Option<usize>,
+    /// Comma-separated field projection
+    #[arg(long)]
+    fields: Option<String>,
+    /// Keep sessions whose project directory was deleted
+    #[arg(long)]
+    include_missing_cwd: bool,
+    /// Override home directory for session discovery (testing/isolation)
+    #[arg(long)]
+    home: Option<PathBuf>,
+    /// Single-line compact JSON output with default compact fields
+    #[arg(long)]
+    compact: bool,
+    /// Single-line JSON output (same as --compact)
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct SearchArgs {
+    /// One or more keywords to match (all must match)
+    keywords: Vec<String>,
+    /// Limit to one runtime
+    #[arg(long)]
+    runtime: Option<String>,
+    /// Search full conversation text when title/preview does not match
+    #[arg(long)]
+    deep: bool,
+    /// Only return live sessions
+    #[arg(long)]
+    live: bool,
+    /// Per-runtime scan depth (default 100)
+    #[arg(long, default_value_t = 100)]
+    limit: usize,
+    /// Return at most N results after sorting
+    #[arg(long)]
+    top: Option<usize>,
+    /// Comma-separated field projection
+    #[arg(long)]
+    fields: Option<String>,
+    /// Keep sessions whose project directory was deleted
+    #[arg(long)]
+    include_missing_cwd: bool,
+    /// Override home directory for session discovery (testing/isolation)
+    #[arg(long)]
+    home: Option<PathBuf>,
+    /// Single-line compact JSON output
+    #[arg(long)]
+    compact: bool,
+    /// Single-line JSON output (same as --compact)
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct ShowArgs {
+    /// Session reference (runtime:id, full id, or unique prefix)
+    session: String,
+    /// Number of trailing messages to show (default 20; ignored when --full)
+    #[arg(long)]
+    messages: Option<usize>,
+    /// Return all conversation messages
+    #[arg(long)]
+    full: bool,
+    /// Include error-only turns in conversation output
+    #[arg(long)]
+    include_errors: bool,
+    /// Per-runtime scan depth for reference resolution (default 200)
+    #[arg(long, default_value_t = 200)]
+    limit: usize,
+    /// Comma-separated field projection
+    #[arg(long)]
+    fields: Option<String>,
+    /// Write full payload atomically to a JSON file
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Keep sessions whose project directory was deleted
+    #[arg(long)]
+    include_missing_cwd: bool,
+    /// Override home directory for session discovery (testing/isolation)
+    #[arg(long)]
+    home: Option<PathBuf>,
+    /// Single-line compact JSON output
+    #[arg(long)]
+    compact: bool,
+    /// Single-line JSON output (same as --compact)
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -150,6 +251,16 @@ fn compact_requested(argv: &[String]) -> bool {
     argv.iter().any(|a| a == "--compact" || a == "--json")
 }
 
+fn resolve_home(explicit: Option<PathBuf>) -> Result<PathBuf, ApiError> {
+    explicit.or_else(sesskit_stats::home_dir).ok_or_else(|| {
+        ApiError::new(
+            "environment_error",
+            "cannot determine the home directory",
+            EXIT_ERROR,
+        )
+    })
+}
+
 fn emit_ok(data: serde_json::Value, compact: bool) -> ExitCode {
     let env = ok(data);
     match render_json(&env, compact) {
@@ -171,6 +282,57 @@ fn emit_err(exc: &ApiError, compact: bool) -> ExitCode {
         Err(e) => eprintln!("sesskit: failed to serialize error: {e}"),
     }
     ExitCode::from(exc.exit_code as u8)
+}
+
+fn cmd_list(args: &ListArgs) -> Result<(serde_json::Value, bool), ApiError> {
+    let compact = args.compact || args.json;
+    let query = ListQuery {
+        home: resolve_home(args.home.clone())?,
+        runtime: args.runtime.clone(),
+        status: args.status.clone(),
+        cwd: args.cwd.clone(),
+        live_only: args.live,
+        limit: args.limit,
+        top: args.top,
+        include_missing_cwd: args.include_missing_cwd,
+        compact,
+        fields: args.fields.clone(),
+    };
+    Ok((run_list(&query)?, compact))
+}
+
+fn cmd_search(args: &SearchArgs) -> Result<(serde_json::Value, bool), ApiError> {
+    let compact = args.compact || args.json;
+    let query = SearchQuery {
+        home: resolve_home(args.home.clone())?,
+        keywords: args.keywords.clone(),
+        runtime: args.runtime.clone(),
+        deep: args.deep,
+        live_only: args.live,
+        limit: args.limit,
+        top: args.top,
+        include_missing_cwd: args.include_missing_cwd,
+        compact,
+        fields: args.fields.clone(),
+    };
+    Ok((run_search(&query)?, compact))
+}
+
+fn cmd_show(args: &ShowArgs) -> Result<(serde_json::Value, bool), ApiError> {
+    let compact = args.compact || args.json;
+    let query = ShowQuery {
+        home: resolve_home(args.home.clone())?,
+        session_ref: args.session.clone(),
+        limit: args.limit,
+        messages: args.messages,
+        full: args.full,
+        include_errors: args.include_errors,
+        include_missing_cwd: args.include_missing_cwd,
+        compact,
+        fields: args.fields.clone(),
+        out: args.out.clone(),
+    };
+    Ok((run_show(&query)?, compact))
 }
 
 fn cmd_version(args: &VersionArgs) -> Result<(serde_json::Value, bool), ApiError> {
@@ -229,14 +391,7 @@ fn cmd_stats(args: &StatsArgs) -> Result<(serde_json::Value, bool), ApiError> {
         return Err(ApiError::usage("since is later than until"));
     }
 
-    let Some(home) = args.home.clone().or_else(sesskit_stats::home_dir) else {
-        return Err(ApiError::new(
-            "environment_error",
-            "cannot determine the home directory",
-            EXIT_ERROR,
-        ));
-    };
-
+    let home = resolve_home(args.home.clone())?;
     let query = StatsQuery {
         home: &home,
         since,
@@ -290,12 +445,12 @@ fn main() -> ExitCode {
     };
 
     let result = match &cli.command {
+        Commands::List(args) => cmd_list(args),
+        Commands::Search(args) => cmd_search(args),
+        Commands::Show(args) => cmd_show(args),
         Commands::Version(args) => cmd_version(args),
         Commands::Describe(args) => cmd_describe(args),
         Commands::Stats(args) => cmd_stats(args),
-        Commands::List { .. } => Err(not_migrated("list", "M2")),
-        Commands::Search { .. } => Err(not_migrated("search", "M2")),
-        Commands::Show { .. } => Err(not_migrated("show", "M2")),
         Commands::Export { .. } => Err(not_migrated("export", "M2")),
         Commands::Share { .. } => Err(not_migrated("share", "M3")),
         Commands::Skills { .. } => Err(not_migrated("skills", "M3")),

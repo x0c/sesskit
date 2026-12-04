@@ -122,3 +122,155 @@ def test_stats_project_mode_live_smoke() -> None:
     assert data["by"] == "project"
     assert len(data["projects"]) <= 5
     assert data["params"] == {"active_gap": 300.0, "event_tail": 60.0}
+
+
+def _write_jsonl(path: Path, rows: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+
+def test_list_search_show_isolated_fixtures(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    missing_proj = tmp_path / "deleted_proj"
+
+    # Pi success + abnormal sessions
+    _write_jsonl(
+        tmp_path / ".pi" / "agent" / "sessions" / "proj" / "2026-12-04_pi-ok.jsonl",
+        [
+            {"type": "session", "id": "pi-ok-11111111", "cwd": str(proj), "timestamp": "2026-12-04T01:00:00Z"},
+            {"type": "session_info", "name": "Pi Alpha Title"},
+            {
+                "type": "message",
+                "id": "m1",
+                "parentId": None,
+                "timestamp": "2026-12-04T01:00:01Z",
+                "message": {"role": "user", "content": [{"type": "text", "text": "hello pi alpha"}]},
+            },
+            {
+                "type": "message",
+                "id": "m2",
+                "parentId": "m1",
+                "timestamp": "2026-12-04T01:00:02Z",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "stop",
+                    "content": [{"type": "text", "text": "deep-needle-token reply"}],
+                },
+            },
+        ],
+    )
+    _write_jsonl(
+        tmp_path / ".pi" / "agent" / "sessions" / "proj" / "2026-12-04_pi-err.jsonl",
+        [
+            {"type": "session", "id": "pi-err-22222222", "cwd": str(proj), "timestamp": "2026-12-04T01:01:00Z"},
+            {
+                "type": "message",
+                "id": "e1",
+                "parentId": None,
+                "timestamp": "2026-12-04T01:01:01Z",
+                "message": {"role": "user", "content": "trigger quota"},
+            },
+            {
+                "type": "message",
+                "id": "e2",
+                "parentId": "e1",
+                "timestamp": "2026-12-04T01:01:02Z",
+                "message": {"role": "assistant", "stopReason": "error", "errorMessage": "429 quota exceeded", "content": []},
+            },
+        ],
+    )
+
+    # Claude session with missing cwd (dropped by default, kept with --include-missing-cwd)
+    _write_jsonl(
+        tmp_path / ".claude" / "projects" / "slug" / "claude-missing-3333.jsonl",
+        [
+            {
+                "type": "user",
+                "sessionId": "claude-missing-3333",
+                "cwd": str(missing_proj),
+                "timestamp": "2026-12-04T01:02:00Z",
+                "message": {"role": "user", "content": "archived claude prompt"},
+            },
+            {
+                "type": "assistant",
+                "sessionId": "claude-missing-3333",
+                "cwd": str(missing_proj),
+                "timestamp": "2026-12-04T01:02:05Z",
+                "message": {
+                    "role": "assistant",
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "archived claude answer"}],
+                },
+            },
+        ],
+    )
+
+    # Codex session with task_complete error
+    _write_jsonl(
+        tmp_path / ".codex" / "sessions" / "2026" / "12" / "04" / "rollout-2026-12-04T01-03-00-codex-err-4444.jsonl",
+        [
+            {"type": "session_meta", "timestamp": "2026-12-04T01:03:00Z", "payload": {"id": "codex-err-4444", "cwd": str(proj)}},
+            {"type": "event_msg", "timestamp": "2026-12-04T01:03:01Z", "payload": {"type": "user_message", "message": "run codex"}},
+            {"type": "event_msg", "timestamp": "2026-12-04T01:03:02Z", "payload": {"type": "task_complete", "error": {"message": "rate limit reached"}}},
+        ],
+    )
+
+    # Default list drops missing-cwd Claude session, keeps 2 Pi + 1 Codex
+    rs_list = _run_rs("list", "--home", str(tmp_path), "--compact")
+    assert rs_list.returncode == 0
+    sessions = json.loads(rs_list.stdout)["data"]["sessions"]
+    by_id = {s["id"]: s for s in sessions}
+    assert set(by_id) == {"pi-ok-11111111", "pi-err-22222222", "codex-err-4444"}
+    assert by_id["pi-ok-11111111"]["status"] == "done"
+    assert by_id["pi-err-22222222"]["status"] == "aborted"
+    assert by_id["codex-err-4444"]["status"] == "aborted"
+
+    # --include-missing-cwd restores the archived Claude session
+    rs_all = _run_rs("list", "--home", str(tmp_path), "--include-missing-cwd", "--compact")
+    assert rs_all.returncode == 0
+    all_ids = {s["id"] for s in json.loads(rs_all.stdout)["data"]["sessions"]}
+    assert "claude-missing-3333" in all_ids
+
+    # Deep search finds token in assistant reply
+    rs_search = _run_rs("search", "deep-needle-token", "--deep", "--home", str(tmp_path), "--compact")
+    assert rs_search.returncode == 0
+    hits = json.loads(rs_search.stdout)["data"]["sessions"]
+    assert len(hits) == 1
+    assert hits[0]["id"] == "pi-ok-11111111"
+
+    # Show --include-errors surfaces error-only turns; default hides them
+    rs_show_no = _run_rs("show", "codex:codex-err-4444", "--full", "--home", str(tmp_path))
+    rs_show_err = _run_rs("show", "codex:codex-err-4444", "--full", "--include-errors", "--home", str(tmp_path))
+    assert len(json.loads(rs_show_no.stdout)["data"]["messages"]) == 1
+    assert len(json.loads(rs_show_err.stdout)["data"]["messages"]) == 2
+
+    # Show --out writes atomically and refuses overwriting live history
+    out_file = tmp_path / "exported.json"
+    rs_out = _run_rs("show", "pi:pi-ok-11111111", "--full", "--out", str(out_file), "--home", str(tmp_path))
+    assert rs_out.returncode == 0
+    assert out_file.is_file()
+    hist_path = tmp_path / ".pi" / "agent" / "sessions" / "proj" / "2026-12-04_pi-ok.jsonl"
+    rs_clobber = _run_rs("show", "pi:pi-ok-11111111", "--out", str(hist_path), "--home", str(tmp_path))
+    assert rs_clobber.returncode == 2
+    assert json.loads(rs_clobber.stdout)["error"]["code"] == "usage_error"
+
+
+@pytest.mark.parametrize("runtime", ["pi", "codex"])
+def test_live_list_and_show_parity(runtime: str) -> None:
+    py_list = json.loads(_run_py("list", "--runtime", runtime, "--limit", "5").stdout)["data"]["sessions"]
+    rs_list = json.loads(_run_rs("list", "--runtime", runtime, "--limit", "5").stdout)["data"]["sessions"]
+    py_by_id = {s["id"]: s for s in py_list}
+    rs_by_id = {s["id"]: s for s in rs_list}
+    common = sorted(set(py_by_id) & set(rs_by_id))
+    if not common:
+        pytest.skip(f"no local {runtime} sessions available")
+    for sid in common[:3]:
+        for field in ("short_id", "cwd", "status", "status_tag", "loop_count", "last_msg_role"):
+            assert rs_by_id[sid][field] == py_by_id[sid][field], f"{runtime}:{sid} {field}"
+    target = f"{runtime}:{common[0]}"
+    for extra in ((), ("--include-errors",)):
+        py_msgs = json.loads(_run_py("show", target, "--full", *extra).stdout)["data"]["messages"]
+        rs_msgs = json.loads(_run_rs("show", target, "--full", *extra).stdout)["data"]["messages"]
+        assert [(m["role"], m["text"]) for m in rs_msgs] == [(m["role"], m["text"]) for m in py_msgs]
+
