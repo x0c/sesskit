@@ -333,15 +333,16 @@ impl RuntimeParser for KimiParser {
         Ok(sessions)
     }
 
-    fn load_conversation(
+    fn load_history(
         &self,
-        session: &SessionInfo,
+        _id: &str,
+        history_path: &str,
         _include_errors: bool,
     ) -> Result<Vec<ConversationMessage>, ApiError> {
-        let bytes = std::fs::read(&session.path).map_err(|e| {
+        let bytes = std::fs::read(history_path).map_err(|e| {
             ApiError::not_found(format!(
                 "cannot read Kimi session history {}: {e}",
-                session.path
+                history_path
             ))
         })?;
         let mut messages: Vec<ConversationMessage> = Vec::new();

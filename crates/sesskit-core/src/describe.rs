@@ -54,6 +54,11 @@ pub const COMMANDS: &[CommandSummary] = &[
         risk: "write_local",
     },
     CommandSummary {
+        name: "read-history",
+        help: "Read plain conversation from a trusted --runtime, --id and --path without session discovery",
+        risk: "read",
+    },
+    CommandSummary {
         name: "export",
         help: "Export full plain-text conversations in a time range",
         risk: "write_local",

@@ -1,4 +1,4 @@
-//! End-to-end integration tests for the standalone Rust `sesskit` CLI (all 14 commands).
+//! End-to-end integration tests for the standalone Rust `sesskit` CLI.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -62,7 +62,7 @@ fn version_and_describe_contracts() {
     assert_eq!(dcmd.status.code(), Some(0));
     let djson: Value = serde_json::from_slice(&dcmd.stdout).unwrap();
     assert_eq!(djson["ok"], true);
-    assert_eq!(djson["data"]["commands"].as_array().unwrap().len(), 14);
+    assert_eq!(djson["data"]["commands"].as_array().unwrap().len(), 15);
     assert_eq!(djson["data"]["runtimes"].as_array().unwrap().len(), 7);
 
     let dunknown = run_cli(&["describe", "does-not-exist"]);
@@ -70,6 +70,50 @@ fn version_and_describe_contracts() {
     let ujson: Value = serde_json::from_slice(&dunknown.stdout).unwrap();
     assert_eq!(ujson["ok"], false);
     assert_eq!(ujson["error"]["code"], "not_found");
+}
+
+#[test]
+fn read_history_uses_the_explicit_file_and_reports_missing_history() {
+    let home = make_temp_home("read-history");
+    let path = home.join("relocated.jsonl");
+    write_jsonl(
+        &path,
+        &[
+            json!({"type":"session","id":"native-id","cwd":home.join("deleted"),"timestamp":"2026-12-04T02:00:00Z"}),
+            json!({"type":"message","id":"m1","parentId":null,"message":{"role":"user","content":"Hello"}}),
+            json!({"type":"message","id":"m2","parentId":"m1","message":{"role":"assistant","stopReason":"error","errorMessage":"Provider rejected the request"}}),
+        ],
+    );
+    let args = [
+        "read-history",
+        "--runtime",
+        "pi",
+        "--id",
+        "native-id",
+        "--path",
+        path.to_str().unwrap(),
+        "--include-errors",
+        "--compact",
+    ];
+    let original = fs::read(&path).unwrap();
+    let out = run_cli(&args);
+    assert_eq!(out.status.code(), Some(0));
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let messages = body["data"]["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[0]["text"], "Hello");
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(messages[1]["text"], "Provider rejected the request");
+    assert_eq!(fs::read(&path).unwrap(), original);
+
+    fs::remove_file(&path).unwrap();
+    let out = run_cli(&args);
+    assert_eq!(out.status.code(), Some(3));
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["error"]["code"], "not_found");
+    let _ = fs::remove_dir_all(&home);
 }
 
 #[test]

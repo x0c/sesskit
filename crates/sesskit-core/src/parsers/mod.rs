@@ -48,6 +48,16 @@ pub trait RuntimeParser: Send + Sync {
         &self,
         session: &SessionInfo,
         include_errors: bool,
+    ) -> Result<Vec<ConversationMessage>, ApiError> {
+        self.load_history(&session.id, &session.path, include_errors)
+    }
+
+    /// Read a caller-resolved native history. This must not perform discovery.
+    fn load_history(
+        &self,
+        id: &str,
+        path: &str,
+        include_errors: bool,
     ) -> Result<Vec<ConversationMessage>, ApiError>;
 }
 

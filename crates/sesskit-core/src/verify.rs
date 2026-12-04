@@ -61,7 +61,7 @@ fn covers_conversation(
             continue;
         };
         let text = if runtime == "pi" && role == "user" {
-            normalize(&crate::parsers::pi::strip_skill_blocks(text))
+            normalize(&crate::parsers::pi::unwrap_user_text(text))
         } else {
             normalize(text)
         };

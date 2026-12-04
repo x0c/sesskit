@@ -458,15 +458,16 @@ impl RuntimeParser for CodexParser {
             .max_by(|a, b| a.mtime.total_cmp(&b.mtime))
     }
 
-    fn load_conversation(
+    fn load_history(
         &self,
-        session: &SessionInfo,
+        _id: &str,
+        history_path: &str,
         include_errors: bool,
     ) -> Result<Vec<ConversationMessage>, ApiError> {
-        let bytes = std::fs::read(&session.path).map_err(|e| {
+        let bytes = std::fs::read(history_path).map_err(|e| {
             ApiError::not_found(format!(
                 "cannot read Codex session history {}: {e}",
-                session.path
+                history_path
             ))
         })?;
         let mut messages: Vec<ConversationMessage> = Vec::new();

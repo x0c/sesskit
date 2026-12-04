@@ -434,15 +434,16 @@ impl RuntimeParser for ClaudeParser {
         exact.next().is_none().then_some(first)
     }
 
-    fn load_conversation(
+    fn load_history(
         &self,
-        session: &SessionInfo,
+        _id: &str,
+        history_path: &str,
         include_errors: bool,
     ) -> Result<Vec<ConversationMessage>, ApiError> {
-        let bytes = std::fs::read(&session.path).map_err(|e| {
+        let bytes = std::fs::read(history_path).map_err(|e| {
             ApiError::not_found(format!(
                 "cannot read Claude session history {}: {e}",
-                session.path
+                history_path
             ))
         })?;
         let mut messages: Vec<ConversationMessage> = Vec::new();

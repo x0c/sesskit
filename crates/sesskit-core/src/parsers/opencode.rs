@@ -590,16 +590,17 @@ impl RuntimeParser for OpenCodeParser {
         None
     }
 
-    fn load_conversation(
+    fn load_history(
         &self,
-        session: &SessionInfo,
+        id: &str,
+        history_path: &str,
         include_errors: bool,
     ) -> Result<Vec<ConversationMessage>, ApiError> {
-        let db_path = Path::new(&session.path);
+        let db_path = Path::new(history_path);
         let conn = connect_ro(db_path).map_err(|e| {
             ApiError::not_found(format!(
                 "cannot open OpenCode database {}: {e}",
-                session.path
+                history_path
             ))
         })?;
 
@@ -612,7 +613,7 @@ impl RuntimeParser for OpenCodeParser {
                 )
                 .map_err(|e| ApiError::not_found(e.to_string()))?;
             let rows = stmt
-                .query_map([&session.id], |r| {
+                .query_map([id], |r| {
                     Ok((
                         r.get::<_, Option<String>>(0)?.unwrap_or_default(),
                         r.get::<_, Option<String>>(1)?.unwrap_or_default(),
@@ -672,7 +673,7 @@ impl RuntimeParser for OpenCodeParser {
                 .prepare("SELECT data FROM part WHERE message_id = ?1 ORDER BY id ASC")
                 .map_err(|e| ApiError::not_found(e.to_string()))?;
             let rows = stmt
-                .query_map([&session.id], |r| {
+                .query_map([id], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, Option<String>>(1)?.unwrap_or_default(),

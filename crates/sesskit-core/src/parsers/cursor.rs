@@ -36,32 +36,49 @@ pub(crate) fn extract_blob_text(obj: &Value, expected_role: &str) -> Option<Stri
         return None;
     }
     let content = obj.get("content")?;
-    if let Some(s) = content.as_str() {
-        let t = s.trim();
-        if !t.is_empty() {
-            return Some(t.to_string());
-        }
-        return None;
-    }
-    if let Some(arr) = content.as_array() {
-        let mut parts = Vec::new();
-        for item in arr {
-            if let Some(m) = item.as_object() {
-                if m.get("type").and_then(Value::as_str) == Some("text") {
-                    if let Some(t) = m.get("text").and_then(Value::as_str) {
-                        let trimmed = t.trim();
-                        if !trimmed.is_empty() {
-                            parts.push(trimmed.to_string());
-                        }
+    let raw = if let Some(s) = content.as_str() {
+        s.to_owned()
+    } else {
+        content
+            .as_array()?
+            .iter()
+            .filter_map(|item| {
+                item.as_str().or_else(|| {
+                    let part = item.as_object()?;
+                    match part.get("type") {
+                        None | Some(Value::Null) => part.get("text")?.as_str(),
+                        Some(kind) if kind.as_str() == Some("text") => part.get("text")?.as_str(),
+                        _ => None,
                     }
-                }
+                })
+            })
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let text = if expected_role == "user" {
+        if raw
+            .trim_start()
+            .starts_with("[Previous conversation summary]:")
+        {
+            return None;
+        }
+        if let Some((query, _)) = raw
+            .split_once("<user_query>")
+            .and_then(|(_, suffix)| suffix.split_once("</user_query>"))
+        {
+            query
+        } else {
+            if raw.chars().take(80).any(|ch| ch == '<') || raw.chars().take(2001).count() > 2000 {
+                return None;
             }
+            &raw
         }
-        if !parts.is_empty() {
-            return Some(parts.join("\n"));
-        }
+    } else {
+        &raw
     }
-    None
+    .trim();
+    (!text.is_empty()).then(|| text.to_owned())
 }
 
 fn read_meta_json_file(chat_dir: &Path) -> Option<Value> {
@@ -288,12 +305,13 @@ impl RuntimeParser for CursorParser {
         Some(first)
     }
 
-    fn load_conversation(
+    fn load_history(
         &self,
-        session: &SessionInfo,
+        _id: &str,
+        history_path: &str,
         _include_errors: bool,
     ) -> Result<Vec<ConversationMessage>, ApiError> {
-        let (dir, store) = history_paths(Path::new(&session.path));
+        let (dir, store) = history_paths(Path::new(history_path));
         let loaded = load_store(&store);
         if loaded.as_ref().is_ok_and(|messages| !messages.is_empty()) {
             return loaded.map_err(ApiError::not_found);
@@ -311,5 +329,32 @@ impl RuntimeParser for CursorParser {
                 .collect());
         }
         loaded.map_err(ApiError::not_found)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_blob_text;
+    use serde_json::json;
+
+    #[test]
+    fn plain_text_uses_current_query_and_drops_replayed_context() {
+        let query = json!({"role":"user","content":[
+            {"text":"<user_info>Context</user_info>"},
+            {"type":"text","text":"<user_query>Real request</user_query>"}
+        ]});
+        assert_eq!(
+            extract_blob_text(&query, "user").as_deref(),
+            Some("Real request")
+        );
+        let replay = json!({"role":"user","content":" [Previous conversation summary]:\n<user_query>Old request</user_query>"});
+        assert_eq!(extract_blob_text(&replay, "user"), None);
+        let context = json!({"role":"user","content":"<user_info>Context only</user_info>"});
+        assert_eq!(extract_blob_text(&context, "user"), None);
+        let response = json!({"role":"assistant","content":["First",{"text":" Second"}]});
+        assert_eq!(
+            extract_blob_text(&response, "assistant").as_deref(),
+            Some("First\n Second")
+        );
     }
 }

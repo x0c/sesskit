@@ -481,6 +481,19 @@ pub(crate) fn resolve_ref_projected(
     Ok(matches.into_iter().next().unwrap())
 }
 
+/// Read the exact history locator supplied by a trusted local caller.
+/// File-backed runtimes use the path; shared databases additionally use the ID.
+pub fn read_history(
+    runtime: &str,
+    id: &str,
+    path: &str,
+    include_errors: bool,
+) -> Result<Vec<ConversationMessage>, ApiError> {
+    let parser = parser_by_id(runtime)
+        .ok_or_else(|| ApiError::not_found(format!("unregistered runtime: {runtime}")))?;
+    parser.load_history(id, path, include_errors)
+}
+
 pub fn run_show(q: &ShowQuery) -> Result<serde_json::Value, ApiError> {
     let opts = ScanOptions {
         limit: q.limit,

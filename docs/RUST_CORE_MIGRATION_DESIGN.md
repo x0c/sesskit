@@ -404,6 +404,31 @@ consumers. See [maintenance](MAINTENANCE.md#python-source-archive) for the
 archive and [the published preview](https://github.com/x0c/sesskit/releases/tag/v0.3.20)
 for the opt-in native build.
 
+#### Installed-consumer conversation gate
+
+Treat the installed host's plain conversation reader as a separate acceptance
+slice. Compare ordered `(role, text)` against the same stable file or SQLite
+history and full runtime ID. In a five-session-per-runtime smoke sample,
+Codex and Antigravity matched all five; Pi matched three, Cursor one, and
+OpenCode resolved only one of five and differed on its text. Claude had no
+local samples. The mismatches block a generic replacement of the host reader.
+
+A host holding a trusted history pointer must be able to read that exact
+runtime, full ID and path without re-listing sessions or reapplying a cwd or
+resume quota. Missing/unreadable history stays an explicit error. The
+[source-build read-history route](LISTING_CLI_EXPORT_KNOWLEDGE_BASE.md#read-a-known-history-directly)
+separates scan membership gaps from conversation projection gaps: the initial
+direct comparison reached all five OpenCode histories, four of which matched.
+After restoring Pi skill commands and Cursor's native user-query filtering,
+23 of 25 comparisons matched in the installed-host smoke test. The two
+remaining differences were Pi's grouping of two assistant items into one and
+a one-character OpenCode text difference. The installed Python adapter
+projects plain messages from typed activity for both runtimes; comparing
+against its legacy parser functions alone would miss this distinction.
+The Rust verifier separately passed 51 real histories across six runtimes;
+that checks Rust conversation-to-transcript coverage, not host equivalence.
+Verify the consumer's actual call path before changing its default.
+
 ### Native CLI performance follow-up
 
 Profile the public entry points on the installed baseline before optimizing.

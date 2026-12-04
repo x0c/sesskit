@@ -89,6 +89,22 @@ plain conversation through the session-dict adapter, and prints the message
 list with `--full` controlling truncation. Missing history surfaces as an
 error envelope, never an empty success.
 
+### Read a known history directly
+
+For source builds with `read-history`, a local caller that already holds a
+trusted native history locator can run:
+
+```sh
+sesskit read-history --runtime "$runtime" --id "$id" --path "$history_path" --compact
+```
+
+The standard envelope carries the ordered plain conversation in
+`data.messages`, with the same message fields and `--include-errors` switch as
+`show`. It performs no discovery, cwd filtering, resume quota, or history
+writes. Use the full native ID for shared databases; file-backed readers
+select by the supplied path. Missing or unreadable history returns an error.
+This route has no session metadata, typed activity, or live-feed attachment.
+
 ### Export flow
 
 `cmd_export()` resolves a time-bounded session set (`--since`, `--until`),

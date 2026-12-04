@@ -7,9 +7,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
 use sesskit_core::commands::{
-    run_export, run_list, run_search, run_show, ExportQuery, ListQuery, SearchQuery, ShowQuery,
+    read_history, run_export, run_list, run_search, run_show, ExportQuery, ListQuery, SearchQuery,
+    ShowQuery,
 };
 use sesskit_core::describe::{describe_all, describe_command};
+use sesskit_core::models::ConversationMessage;
 use sesskit_core::performance::{run_performance, PerformanceQuery};
 use sesskit_core::skills::{run_skills, SkillsQuery};
 use sesskit_core::stats::{build_stats_ledger, StatsGroupBy, StatsQuery};
@@ -43,6 +45,8 @@ enum Commands {
     Search(SearchArgs),
     /// Show one session plus plain-text conversation messages
     Show(ShowArgs),
+    /// Read plain conversation messages from an explicitly located native history
+    ReadHistory(ReadHistoryArgs),
     /// Export full plain-text conversations in a time range
     Export(ExportArgs),
     /// Show preserved native token/cost usage for one session
@@ -138,6 +142,25 @@ struct SearchArgs {
     /// Single-line JSON output (same as --compact)
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Debug, Args)]
+struct ReadHistoryArgs {
+    /// Runtime identifier, such as pi or opencode
+    #[arg(long)]
+    runtime: String,
+    /// Full native session ID (used to select rows in shared databases)
+    #[arg(long)]
+    id: String,
+    /// Trusted native history path, as returned by list
+    #[arg(long)]
+    path: String,
+    /// Include error-only turns in conversation output
+    #[arg(long)]
+    include_errors: bool,
+    /// Single-line JSON output
+    #[arg(long, alias = "json")]
+    compact: bool,
 }
 
 #[derive(Debug, Args)]
@@ -860,6 +883,15 @@ fn main() -> ExitCode {
         Commands::List(args) => cmd_list(args),
         Commands::Search(args) => cmd_search(args),
         Commands::Show(args) => cmd_show(args),
+        Commands::ReadHistory(args) => {
+            read_history(&args.runtime, &args.id, &args.path, args.include_errors).map(|messages| {
+                let messages: Vec<_> = messages
+                    .into_iter()
+                    .map(ConversationMessage::into_cli_json)
+                    .collect();
+                (serde_json::json!({"messages": messages}), args.compact)
+            })
+        }
         Commands::Version(args) => cmd_version(args),
         Commands::Describe(args) => cmd_describe(args),
         Commands::Stats(args) => cmd_stats(args),

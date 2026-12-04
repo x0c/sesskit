@@ -46,36 +46,56 @@ pub(crate) fn extract_content_text(content: Option<&Value>) -> String {
                         }
                     }
                 }
-            } else if let Some(s) = block.as_str() {
-                let trimmed = s.trim();
-                if !trimmed.is_empty() {
-                    parts.push(trimmed.to_string());
-                }
             }
         }
-        return parts.join("\n").trim().to_string();
+        return parts.join("\n\n");
     }
     String::new()
 }
 
-/// Strip Pi `<skill ...>...</skill>` injected preamble blocks from user text.
-pub(crate) fn strip_skill_blocks(text: &str) -> String {
+/// Recover human arguments or the explicit command from native skill blocks.
+pub(crate) fn unwrap_user_text(text: &str) -> String {
     let mut rest = text.trim();
-    while rest.starts_with("<skill") {
-        let Some(end_idx) = rest.find("</skill>") else {
-            break;
-        };
-        rest = rest[end_idx + "</skill>".len()..].trim();
+    let mut names = Vec::new();
+    while let Some((name, tail)) = skill_block_prefix(rest) {
+        names.push(format!("/skill:{name}"));
+        rest = tail.trim();
     }
-    rest.to_string()
+    if rest.is_empty() {
+        names.join(" ")
+    } else {
+        rest.to_owned()
+    }
+}
+
+fn skill_block_prefix(text: &str) -> Option<(&str, &str)> {
+    let text = text.strip_prefix("<skill name=\"")?;
+    let (name, text) = text.split_once("\" location=\"")?;
+    if name.len() > 64
+        || !name.split('-').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        })
+    {
+        return None;
+    }
+    let (location, body) = text.split_once("\">")?;
+    if location.is_empty() || location.contains(['"', '\r', '\n']) {
+        return None;
+    }
+    const CLOSE: &str = "</skill>";
+    let tail = body
+        .match_indices("\n</skill>")
+        .map(|(i, _)| &body[i + 1 + CLOSE.len()..])
+        .find(|tail| tail.is_empty() || tail.starts_with('\n') || tail.starts_with("\r\n"))
+        .or_else(|| body.split_once(CLOSE).map(|(_, tail)| tail))?;
+    Some((name, tail))
 }
 
 fn user_message_text(content: Option<&Value>) -> String {
-    let raw = extract_content_text(content);
-    if raw.is_empty() {
-        return raw;
-    }
-    strip_skill_blocks(&raw)
+    unwrap_user_text(&extract_content_text(content))
 }
 
 fn parse_entries(bytes: &[u8]) -> Vec<Value> {
@@ -379,15 +399,16 @@ impl RuntimeParser for PiParser {
         exact.next().is_none().then_some(first)
     }
 
-    fn load_conversation(
+    fn load_history(
         &self,
-        session: &SessionInfo,
+        _id: &str,
+        history_path: &str,
         include_errors: bool,
     ) -> Result<Vec<ConversationMessage>, ApiError> {
-        let bytes = std::fs::read(&session.path).map_err(|e| {
+        let bytes = std::fs::read(history_path).map_err(|e| {
             ApiError::not_found(format!(
                 "cannot read Pi session history {}: {e}",
-                session.path
+                history_path
             ))
         })?;
         let entries = parse_entries(&bytes);
@@ -430,5 +451,29 @@ impl RuntimeParser for PiParser {
             });
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{extract_content_text, unwrap_user_text};
+    use serde_json::json;
+
+    #[test]
+    fn plain_text_keeps_native_skill_commands_and_paragraphs() {
+        let block = "<skill name=\"doc-update\" location=\"/skills/doc-update/SKILL.md\">\nInstructions.\n</skill>";
+        assert_eq!(unwrap_user_text(block), "/skill:doc-update");
+        assert_eq!(
+            unwrap_user_text(&format!("{block}\nA request")),
+            "A request"
+        );
+        let lookalike = "<skill name=\"typo\">A sample</skill>";
+        assert_eq!(unwrap_user_text(lookalike), lookalike);
+        let content = json!([
+            {"type":"text","text":" First "},
+            {"type":"thinking","text":"not conversation"},
+            {"type":"text","text":"Second"}
+        ]);
+        assert_eq!(extract_content_text(Some(&content)), "First\n\nSecond");
     }
 }
