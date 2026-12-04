@@ -2,8 +2,9 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -114,6 +115,116 @@ fn read_history_uses_the_explicit_file_and_reports_missing_history() {
     assert_eq!(body["ok"], false);
     assert_eq!(body["error"]["code"], "not_found");
     let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn codex_follow_commits_terminal_evidence_only_at_a_record_boundary() {
+    for (max_records, checkpoint_count) in [("100", 2), ("4", 1)] {
+        let home = make_temp_home("codex-committed-outcome");
+        let id = "12345678-aaaa-4000-8000-000000000001";
+        let path = home.join(format!(
+            ".codex/sessions/2026/12/rollout-2026-12-04T00-00-00-{id}.jsonl"
+        ));
+        write_jsonl(
+            &path,
+            &[
+                json!({"type":"session_meta","payload":{"id":id,"cwd":home}}),
+                json!({"type":"event_msg","payload":{"type":"user_message","message":"Question"}}),
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"active"}}),
+            ],
+        );
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        // This is valid JSON but has not reached the native line boundary.
+        let terminal =
+            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"active"}});
+        write!(file, "{terminal}").unwrap();
+        let reference = format!("codex:{id}");
+        let home_arg = home.to_str().unwrap();
+        let mut child = Command::new(bin())
+            .env_remove("CODEX_HOME")
+            .args([
+                "stream",
+                &reference,
+                "--home",
+                home_arg,
+                "--polls",
+                "4",
+                "--poll-interval-ms",
+                "75",
+                "--timeout",
+                "2",
+                "--max-records",
+                max_records,
+            ])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut opening = String::new();
+        reader.read_line(&mut opening).unwrap();
+        let state: Value = serde_json::from_str(&opening).unwrap();
+        // Finish the native write before asserting, so the child always exits.
+        writeln!(file).unwrap();
+        let records: Vec<Value> = reader
+            .lines()
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .collect();
+        assert!(child.wait().unwrap().success());
+
+        assert_eq!(state["type"], "state");
+        assert_eq!(state["outcome"]["status"], "pending");
+        assert_eq!(state["outcome"]["turn_id"], "active");
+        assert_eq!(
+            records.iter().filter(|r| r["type"] == "checkpoint").count(),
+            checkpoint_count
+        );
+        let checkpoint = records.iter().find(|r| r["type"] == "checkpoint").unwrap();
+        assert_eq!(checkpoint["outcome"]["status"], "done");
+        assert_eq!(checkpoint["outcome"]["evidence"]["origin"], "native");
+        // A terminal marker updates the checkpoint without inventing a chat row.
+        assert_eq!(records.iter().filter(|r| r["type"] == "upsert").count(), 1);
+
+        let resumed = Command::new(bin())
+            .env_remove("CODEX_HOME")
+            .args([
+                "stream",
+                &reference,
+                "--home",
+                home_arg,
+                "--once",
+                "--cursor",
+                checkpoint["cursor"].as_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(resumed.status.success());
+        let resumed: Vec<Value> = String::from_utf8_lossy(&resumed.stdout)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(!resumed
+            .iter()
+            .any(|r| r["type"] == "reset" || r["type"] == "upsert"));
+        assert_eq!(resumed[1]["outcome"], checkpoint["outcome"]);
+
+        let shown = Command::new(bin())
+            .env_remove("CODEX_HOME")
+            .args([
+                "show",
+                &reference,
+                "--home",
+                home_arg,
+                "--fields",
+                "status,history_path",
+            ])
+            .output()
+            .unwrap();
+        assert!(shown.status.success());
+        let shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
+        assert_eq!(shown["data"]["status"], checkpoint["outcome"]["status"]);
+        assert_eq!(shown["data"]["history_path"], path.to_str().unwrap());
+        let _ = fs::remove_dir_all(&home);
+    }
 }
 
 #[test]

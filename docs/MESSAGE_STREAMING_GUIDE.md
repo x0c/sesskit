@@ -117,16 +117,22 @@ The schema is `sesskit.message-stream/v1`, shipped in both schema directories.
    exit code. `outcome` on checkpoints is the selected source's last evidenced
    historical turn, never process liveness; EOF alone is never success evidence.
 
-**Rust preview limitation (Codex history follow).** A bounded test opened a
-pending session, then appended a native `task_complete` record without
-restarting the observer. It delivered the terminal reply but checkpointed
-`pending`; a fresh `show` of the exact same history returned `done`. The Rust
-observer currently captures outcome at open even while transcript records
-advance. Do not use that field for completion decisions during a long-lived
-Rust follow. The [follow acceptance gate](ABSTRACTION_REDESIGN.md#rust-implementation-boundary)
-requires outcome to advance with complete native records and to agree with a
-fresh read at the same revision, including aborts and resume. Re-scanning the
-whole history per append would undo the bounded-tail read benefit.
+**Codex checkpoints in Rust source builds after `v0.3.20`.** The published
+preview captured outcome at open: appending `task_complete` delivered the
+reply but left the checkpoint `pending` while a fresh `show` returned `done`.
+The source build advances transcript and outcome from the same complete
+newline-terminated records and shares turn interpretation with history status.
+A native start supersedes prior terminal state; a terminal record with a
+different known `turn_id` cannot finish that turn. Error-bearing completion
+stays aborted even without display text. The outcome includes the observed
+`turn_id` when present and distinguishes inferred pending from a native start.
+
+Follow emits an updated checkpoint after the relevant upserts without waiting
+for the observation to end, even if a terminal record had no chat text. If
+an intermediate checkpoint cannot fit while reserving final records, the
+stream ends with the latest final checkpoint under the existing budget. These
+updates preserve transcript and cursor encoding and use only the validated
+suffix on append. See the [acceptance evidence](ABSTRACTION_REDESIGN.md#rust-implementation-boundary).
 
 The retained display window is 1–200 events (default 200), not a full transcript.
 `truncated` reports tail/eviction/budget limits. Retained existing reader indexes

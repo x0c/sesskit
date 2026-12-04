@@ -132,10 +132,27 @@ identical records. Five alternating runs measured `read-history` 10.6 → 9.9 ms
 `share` 15.9 → 15.7 ms and `show` 13.8 → 13.1 ms for the same reference; no
 throughput claim follows from those single-session medians.
 
-Next, require replay and terminal-evidence tests on an append-first runtime such as
-Codex before replacing external incremental APIs. Migrate independent search,
-observation and analysis paths when their contracts pass. This avoids a bulk
-port of dormant APIs or a new service whose cost only appears at deployment.
+**Append-source slice: Codex.** Status discovery, stream replay and validated
+suffix reads share one turn reducer. The history reader advances state and
+transcript from the same complete JSONL prefix; a terminal record may update
+outcome without adding a transcript event. A newer native start binds its turn
+ID, so a late terminal from a prior known turn cannot finish it. Distinguish
+source continuation from the existing delivery cursor and send updated
+checkpoints within the existing output budgets. See the
+[stream contract](MESSAGE_STREAMING_GUIDE.md#applying-records)
+for the release boundary. On 14 stable real Codex histories (eight completed,
+six aborted), fresh status and checkpoint outcome agreed; prior Rust messages,
+transcripts and last-agent excerpts matched. A prior Rust cursor resumed without
+reset, and controlled fixtures covered complete and partial boundaries, late
+prior-turn terminals, textless completion, structured error and interruption.
+On the same 18.8 MiB history, five alternating cold `stream --once` runs had
+medians of 31.67 and 32.43 ms; `show` and `share` were also within 1.5%.
+
+These three slices exercise a branch-based JSONL history, SQLite revisions,
+and appended JSONL. The public activity, paging, and native-feed contracts
+are separate work: migrate independent search, observation and analysis paths
+when their evidence and packaging gates pass. This avoids a bulk port of
+dormant APIs or a new service whose cost only appears at deployment.
 
 ### Cross-runtime structure
 

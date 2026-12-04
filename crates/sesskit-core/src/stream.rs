@@ -13,8 +13,8 @@ use serde_json::{json, Value};
 use crate::commands::resolve_ref_projected;
 use crate::envelope::{ApiError, EXIT_ERROR};
 use crate::models::{status_label, SessionInfo};
-use crate::parsers::ScanOptions;
-use crate::transcript::{append_jsonl_events, load_events, TranscriptEvent};
+use crate::parsers::{codex::turn::TurnState, ScanOptions};
+use crate::transcript::{append_jsonl_events, codex_snapshot_events, load_events, TranscriptEvent};
 
 pub const STREAM_SCHEMA_ID: &str = "sesskit.message-stream/v1";
 
@@ -199,11 +199,60 @@ fn prefix_hash(events: &[Value], count: usize) -> Option<u64> {
     Some(events.get(..count)?.iter().fold(0, next_digest))
 }
 
-fn snapshot(session: &SessionInfo) -> Result<Vec<Value>, ApiError> {
-    Ok(load_events(session)?
-        .into_iter()
-        .map(TranscriptEvent::into_json)
-        .collect())
+struct Snapshot {
+    events: Vec<Value>,
+    tail: Option<JsonlTail>,
+    codex_turn: Option<TurnState>,
+}
+
+fn snapshot(session: &SessionInfo, stamp: &mut SourceStamp) -> Result<Snapshot, ApiError> {
+    if session.source != "codex" {
+        return Ok(Snapshot {
+            events: load_events(session)?
+                .into_iter()
+                .map(TranscriptEvent::into_json)
+                .collect(),
+            tail: JsonlTail::open(session, stamp),
+            codex_turn: None,
+        });
+    }
+
+    // Decode outcome and events from the exact prefix used to seed the tail.
+    // A growing file may commit more records during this read; their bytes
+    // belong to the next poll. Retry replacement or in-place rewrite races.
+    for _ in 0..3 {
+        let mut bytes = Vec::new();
+        fs::File::open(&session.path)
+            .and_then(|file| file.take(stamp.size).read_to_end(&mut bytes))
+            .map_err(|e| ApiError::not_found(format!("cannot read Codex history: {e}")))?;
+        let after = source_stamp(session)?;
+        if bytes.len() as u64 == stamp.size
+            && after.id == stamp.id
+            && (after.size > stamp.size || after == *stamp)
+        {
+            bytes.truncate(complete_prefix_len(&bytes));
+            let tail = JsonlTail::from_committed_bytes(&bytes);
+            let (events, turn) = codex_snapshot_events(&bytes);
+            return Ok(Snapshot {
+                events: events.into_iter().map(TranscriptEvent::into_json).collect(),
+                tail: Some(tail),
+                codex_turn: Some(turn),
+            });
+        }
+        *stamp = after;
+    }
+    Err(ApiError::new(
+        "history_changed",
+        "Codex history changed during the snapshot read",
+        EXIT_ERROR,
+    ))
+}
+
+fn complete_prefix_len(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |at| at + 1)
 }
 
 // Codex/Claude append ordered JSONL. Retain the last complete offset and
@@ -215,6 +264,18 @@ struct JsonlTail {
 }
 
 impl JsonlTail {
+    fn from_committed_bytes(bytes: &[u8]) -> Self {
+        let head_len = bytes.len().min(512);
+        let mut hash = DefaultHasher::new();
+        bytes[..head_len].hash(&mut hash);
+        bytes[bytes.len() - head_len..].hash(&mut hash);
+        Self {
+            offset: bytes.len() as u64,
+            fingerprint: hash.finish(),
+            head_len,
+        }
+    }
+
     fn fingerprint(file: &mut fs::File, offset: u64, head_len: usize) -> Option<u64> {
         let mut hash = DefaultHasher::new();
         let mut buf = [0; 512];
@@ -261,12 +322,7 @@ impl JsonlTail {
         }
         let mut suffix = vec![0; growth as usize];
         file.read_exact(&mut suffix).ok()?;
-        suffix.truncate(
-            suffix
-                .iter()
-                .rposition(|&b| b == b'\n')
-                .map_or(0, |at| at + 1),
-        );
+        suffix.truncate(complete_prefix_len(&suffix));
         self.offset += suffix.len() as u64;
         self.fingerprint = Self::fingerprint(&mut file, self.offset, self.head_len)?;
         Some(suffix)
@@ -327,7 +383,7 @@ struct View<'a> {
     session: &'a str,
     state: &'static str,
     position: Position,
-    outcome: &'a Value,
+    outcome: Value,
 }
 
 impl View<'_> {
@@ -339,11 +395,27 @@ impl View<'_> {
             kind,
         )
     }
-    fn terminal(&self, seq: usize, reason: &str, truncated: bool) -> (Vec<u8>, Vec<u8>) {
+    fn update_codex_outcome(&mut self, turn: Option<&TurnState>) -> bool {
+        let Some(outcome) = turn.map(TurnState::outcome) else {
+            return false;
+        };
+        if self.outcome == outcome {
+            return false;
+        }
+        self.outcome = outcome;
+        true
+    }
+
+    fn checkpoint(&self, truncated: bool) -> StreamRecord {
         let mut checkpoint = self.record("checkpoint");
         checkpoint.cursor = Some(self.position.encode());
         checkpoint.outcome = Some(self.outcome.clone());
         checkpoint.truncated = truncated;
+        checkpoint
+    }
+
+    fn terminal(&self, seq: usize, reason: &str, truncated: bool) -> (Vec<u8>, Vec<u8>) {
+        let checkpoint = self.checkpoint(truncated);
         let mut end = checkpoint.clone();
         end.record_type = "end";
         end.reason = Some(reason.into());
@@ -374,15 +446,16 @@ pub fn run_stream<W: Write>(q: &StreamQuery, writer: &mut W) -> Result<(), ApiEr
     };
     let session = resolve_ref_projected(&q.session_ref, &opts, false)?;
     let key = session.key();
-    let status = status_label(&session.status_tag);
-    let outcome = json!({"status": status, "evidence": {"origin": if status == "unknown" { "unknown" } else { "native" }}});
     let mut stamp = source_stamp(&session)?;
+    let Snapshot {
+        mut events,
+        mut tail,
+        mut codex_turn,
+    } = snapshot(&session, &mut stamp)?;
     let mut source_hasher = DefaultHasher::new();
     key.hash(&mut source_hasher);
     stamp.id.hash(&mut source_hasher);
     let mut source = source_hasher.finish();
-    let mut events = snapshot(&session)?;
-    let mut tail = JsonlTail::open(&session, &stamp);
     let resume = q
         .cursor
         .as_deref()
@@ -399,7 +472,10 @@ pub fn run_stream<W: Write>(q: &StreamQuery, writer: &mut W) -> Result<(), ApiEr
         } else {
             "available"
         },
-        outcome: &outcome,
+        outcome: codex_turn.as_ref().map_or_else(|| {
+            let status = status_label(&session.status_tag);
+            json!({"status": status, "evidence": {"origin": if status == "unknown" { "unknown" } else { "native" }}})
+        }, TurnState::outcome),
         position: resume.unwrap_or(Position {
             source,
             generation: now,
@@ -421,7 +497,7 @@ pub fn run_stream<W: Write>(q: &StreamQuery, writer: &mut W) -> Result<(), ApiEr
     let mut needs_reset = q.cursor.is_some() && resume.is_none();
     let mut state = view.record("state");
     state.reason = Some("history_snapshot".into());
-    state.outcome = Some(outcome.clone());
+    state.outcome = Some(view.outcome.clone());
     let state = serialize(state, 1);
     let (cp, end) = view.terminal(2, "budget_reached", true);
     if output.fits(&[&state, &cp, &end]) {
@@ -431,6 +507,7 @@ pub fn run_stream<W: Write>(q: &StreamQuery, writer: &mut W) -> Result<(), ApiEr
     let mut polls = 0;
     let mut emitted = 0;
     let mut truncated = false;
+    let mut checkpoint_due = false;
     let mut line = Vec::with_capacity(4096);
     let reason = 'observe: loop {
         polls += 1;
@@ -495,13 +572,23 @@ pub fn run_stream<W: Write>(q: &StreamQuery, writer: &mut W) -> Result<(), ApiEr
         if !q.unbounded && remaining <= 0.0 {
             break "timeout";
         }
+        if checkpoint_due {
+            let checkpoint = serialize(view.checkpoint(false), output.seq + 1);
+            let (cp, end) = view.terminal(output.seq + 2, "budget_reached", true);
+            if !output.fits(&[&checkpoint, &cp, &end]) {
+                truncated = true;
+                break "budget_reached";
+            }
+            output.push(&checkpoint).map_err(io_error)?;
+            checkpoint_due = false;
+        }
         let interval = Duration::from_millis(q.poll_interval_ms.clamp(50, 60_000));
         std::thread::sleep(if q.unbounded {
             interval
         } else {
             Duration::from_secs_f64(remaining.min(interval.as_secs_f64()))
         });
-        let next = match source_stamp(&session) {
+        let mut next = match source_stamp(&session) {
             Ok(next) => next,
             Err(error) => {
                 let mut end = view.record("end");
@@ -522,8 +609,10 @@ pub fn run_stream<W: Write>(q: &StreamQuery, writer: &mut W) -> Result<(), ApiEr
                     .as_mut()
                     .and_then(|reader| reader.advance(Path::new(&session.path), next.size))
                 {
-                    let append = append_jsonl_events(&session.source, &suffix, &events);
+                    let append =
+                        append_jsonl_events(&session.source, &suffix, &events, codex_turn.as_mut());
                     events.extend(append.into_iter().map(TranscriptEvent::into_json));
+                    checkpoint_due |= view.update_codex_outcome(codex_turn.as_ref());
                     view.state = if events.is_empty() {
                         "empty"
                     } else {
@@ -533,8 +622,12 @@ pub fn run_stream<W: Write>(q: &StreamQuery, writer: &mut W) -> Result<(), ApiEr
                     continue;
                 }
             }
-            let updated = match snapshot(&session) {
-                Ok(events) => events,
+            let Snapshot {
+                events: updated,
+                tail: next_tail,
+                codex_turn: next_turn,
+            } = match snapshot(&session, &mut next) {
+                Ok(snapshot) => snapshot,
                 Err(error) => {
                     let mut end = view.record("end");
                     end.error = Some(error_payload(&error));
@@ -548,7 +641,9 @@ pub fn run_stream<W: Write>(q: &StreamQuery, writer: &mut W) -> Result<(), ApiEr
                     return Ok(());
                 }
             };
-            tail = JsonlTail::open(&session, &next);
+            tail = next_tail;
+            codex_turn = next_turn;
+            checkpoint_due |= view.update_codex_outcome(codex_turn.as_ref());
             if next.id != stamp.id
                 || prefix_hash(&updated, view.position.index) != Some(view.position.digest)
             {
@@ -600,7 +695,7 @@ mod tests {
         let bytes = br#"{"type":"event_msg","payload":{"type":"agent_message","message":"same"}}
 {"type":"event_msg","payload":{"type":"task_complete","error":{"message":"quota"}}}
 "#;
-        let events = append_jsonl_events("codex", bytes, &previous);
+        let events = append_jsonl_events("codex", bytes, &previous, None);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].seq, 2);
         assert_eq!(events[0].text.as_deref(), Some("quota"));

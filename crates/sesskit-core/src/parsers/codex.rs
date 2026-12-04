@@ -10,12 +10,15 @@ use sesskit_stats::jsonl;
 use crate::envelope::ApiError;
 use crate::models::{
     clip_chars, display_cwd, effective_session_time, ConversationMessage, SessionInfo,
-    EXCERPT_LIMIT, STATUS_ABORTED, STATUS_DONE, STATUS_NONE, STATUS_PENDING,
+    EXCERPT_LIMIT,
 };
 use crate::parsers::{
     collect_jsonl_files, cwd_exists, env_dir, parse_json_timestamp, RuntimeParser, ScanOptions,
 };
 use crate::timeutil::format_message_time;
+
+pub(crate) mod turn;
+use turn::TurnState;
 
 pub struct CodexParser;
 
@@ -194,8 +197,7 @@ fn parse_session_file(
     let mut last_agent = String::new();
     let mut last_user_pos: isize = -1;
     let mut last_agent_pos: isize = -1;
-    let mut last_event_type: Option<String> = None;
-    let mut task_complete_had_error = false;
+    let mut turn = TurnState::default();
     let mut event_time: Option<f64> = None;
 
     for (idx, line) in jsonl::lines(&bytes, 0).enumerate() {
@@ -247,8 +249,7 @@ fn parse_session_file(
             }
             last_user = u_txt;
             last_user_pos = pos;
-            last_event_type = Some("user_message".to_string());
-            task_complete_had_error = false;
+            turn.observe(&entry, true, false);
             continue;
         }
 
@@ -256,33 +257,29 @@ fn parse_session_file(
         if !a_txt.is_empty() {
             last_agent = a_txt;
             last_agent_pos = pos;
-            last_event_type = Some("agent_message".to_string());
-            task_complete_had_error = false;
+            turn.observe(&entry, false, true);
             continue;
         }
 
+        if !turn.observe(&entry, false, false) {
+            continue;
+        }
         if entry_type == "event_msg" {
             if let Some(p) = payload {
                 let pt = p.get("type").and_then(Value::as_str).unwrap_or("");
                 match pt {
                     "task_complete" => {
-                        if let Some(err_txt) = task_complete_error_text(p) {
-                            task_complete_had_error = true;
-                            last_agent = err_txt;
+                        if let Some(text) = task_complete_error_text(p) {
+                            last_agent = text;
                             last_agent_pos = pos;
-                            last_event_type = Some("error".to_string());
-                        } else {
-                            if let Some(msg) = p
-                                .get("last_agent_message")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                last_agent = msg.to_string();
-                                last_agent_pos = pos;
-                            }
-                            last_event_type = Some("task_complete".to_string());
-                            task_complete_had_error = false;
+                        } else if let Some(text) = p
+                            .get("last_agent_message")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            last_agent = text.to_owned();
+                            last_agent_pos = pos;
                         }
                     }
                     "turn_aborted" | "error" => {
@@ -296,7 +293,6 @@ fn parse_session_file(
                             last_agent = msg.to_string();
                             last_agent_pos = pos;
                         }
-                        last_event_type = Some(pt.to_string());
                     }
                     _ => {}
                 }
@@ -314,16 +310,7 @@ fn parse_session_file(
     let id = session_id.or_else(|| extract_uuid_from_filename(path))?;
     let native_title = index.get(&id).cloned();
 
-    let status_tag = if task_complete_had_error {
-        STATUS_ABORTED
-    } else {
-        match last_event_type.as_deref() {
-            Some("task_complete") => STATUS_DONE,
-            Some("turn_aborted" | "error") => STATUS_ABORTED,
-            Some("user_message") => STATUS_PENDING,
-            _ => STATUS_NONE,
-        }
-    };
+    let status_tag = turn.status_tag();
 
     let last_msg_role = if last_user_pos > last_agent_pos {
         Some("user".to_string())

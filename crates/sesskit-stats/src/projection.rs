@@ -85,6 +85,7 @@ const CODEX_LIST: Fields = &[
             ("role", Raw),
             ("id", Raw),
             ("cwd", Raw),
+            ("turn_id", Raw),
             ("message", Raw),
             ("last_agent_message", Raw),
             ("error", Raw),

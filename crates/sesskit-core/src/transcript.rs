@@ -12,7 +12,7 @@ use crate::commands::resolve_ref;
 use crate::describe::RUNTIMES;
 use crate::envelope::{ok, ApiError, EXIT_USAGE};
 use crate::models::{SessionInfo, DEFAULT_LIST_FIELDS};
-use crate::parsers::{parse_json_timestamp, parser_by_id, ScanOptions};
+use crate::parsers::{codex::turn::TurnState, parse_json_timestamp, parser_by_id, ScanOptions};
 use crate::paths::{assert_safe_output, atomic_write_json};
 
 mod sqlite;
@@ -390,11 +390,18 @@ fn load_codex_events(path: &str, keep_output: bool) -> Result<Vec<TranscriptEven
     let bytes = std::fs::read(path)
         .map_err(|e| ApiError::not_found(format!("cannot read Codex history {path}: {e}")))?;
     let mut sink = Sink::new(keep_output);
-    append_codex_events(&bytes, &mut sink);
+    append_codex_events(&bytes, &mut sink, None);
     Ok(sink.events)
 }
 
-fn append_codex_events(bytes: &[u8], sink: &mut Sink) {
+pub(crate) fn codex_snapshot_events(bytes: &[u8]) -> (Vec<TranscriptEvent>, TurnState) {
+    let mut sink = Sink::new(true);
+    let mut turn = TurnState::default();
+    append_codex_events(bytes, &mut sink, Some(&mut turn));
+    (sink.events, turn)
+}
+
+fn append_codex_events(bytes: &[u8], sink: &mut Sink, mut turn: Option<&mut TurnState>) {
     for line in jsonl::lines(bytes, 0) {
         let parsed = if sink.keep_output {
             jsonl::parse(line)
@@ -412,10 +419,16 @@ fn append_codex_events(bytes: &[u8], sink: &mut Sink) {
         let pt = payload.get("type").and_then(Value::as_str).unwrap_or("");
         let text = crate::parsers::codex::user_message_text(&entry);
         if !text.is_empty() {
+            if let Some(turn) = turn.as_deref_mut() {
+                turn.observe(&entry, true, false);
+            }
             sink.push_distinct_text("user_message", ts, text);
             continue;
         }
         let text = crate::parsers::codex::assistant_message_text(&entry);
+        if let Some(turn) = turn.as_deref_mut() {
+            turn.observe(&entry, false, !text.is_empty());
+        }
         if !text.is_empty() {
             sink.push_distinct_text("assistant_message", ts, text);
             continue;
@@ -565,10 +578,11 @@ pub(crate) fn append_jsonl_events(
     runtime: &str,
     bytes: &[u8],
     previous: &[Value],
+    codex_turn: Option<&mut TurnState>,
 ) -> Vec<TranscriptEvent> {
     let mut sink = Sink::after(previous);
     match runtime {
-        "codex" => append_codex_events(bytes, &mut sink),
+        "codex" => append_codex_events(bytes, &mut sink, codex_turn),
         "claude" => append_claude_events(bytes, &mut sink),
         _ => {}
     }
@@ -721,8 +735,8 @@ mod tests {
         );
         let mut full = Sink::new(true);
         let mut compact = Sink::new(false);
-        append_codex_events(input.as_bytes(), &mut full);
-        append_codex_events(input.as_bytes(), &mut compact);
+        append_codex_events(input.as_bytes(), &mut full, None);
+        append_codex_events(input.as_bytes(), &mut compact, None);
         assert_eq!(full.events.len(), 1);
         assert_eq!(compact.events.len(), 1);
         let event = full.events.pop().unwrap();
