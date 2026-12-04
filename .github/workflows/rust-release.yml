@@ -56,7 +56,7 @@ jobs:
           tar -czf dist/sesskit-${{ matrix.target }}.tar.gz -C dist sesskit
           rm dist/sesskit
           git rev-parse HEAD > dist/source-commit.txt
-          shasum -a 256 dist/sesskit-${{ matrix.target }}.tar.gz > dist/SHA256SUMS
+          (cd dist && shasum -a 256 sesskit-${{ matrix.target }}.tar.gz > SHA256SUMS)
       - name: Smoke test release binary
         run: |
           ./target/${{ matrix.target }}/release/sesskit --version

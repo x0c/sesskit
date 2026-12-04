@@ -381,6 +381,29 @@ provider/subdivision metadata require further ports. Keep those consumers on
 the last published compatible interface while comparing the native output;
 passing format, lint, and Rust smoke tests is not a substitute for that check.
 
+### Consumer cutover gates
+
+The owner approved full downstream cutover followed by retirement of the
+Python implementation. Ship the native CLI preview without changing the
+Python default release while consumers still need its interfaces. Archive the
+Python source and artifacts at the immutable `v0.3.19` tag/release; keep
+existing compatible pins until their owners can verify a native replacement.
+
+| Consumer contract | Migration gate |
+|---|---|
+| Rust statistics crate | Pin the exact reviewed release source and compare normalized card/report values on the same histories, accounting for only deliberate wall-clock fields. |
+| CLI listings and transcript intake | Preserve the first real user prompt, history identity, errors, session relationships where used, and transcript origin. A last-message excerpt cannot stand in for first-prompt provenance. |
+| Typed session control and rich history | Expose ordered typed activity, native turn outcomes and completion identity, terminal errors, refresh/signatures, message/tool correlation, interaction requests, and page/resume consistency; compare through the installed consumer path. |
+| Host-supplied live observations | Consume native feed frames, preserve partial/final event identity, and degrade to historical reads without losing evidence or treating unknown outcomes as complete. |
+| Packaging | Verify the immutable native archive and digest from independent installation paths. Remove Python wheel dependencies and legacy setup routes only after the consumer's default path and fixtures pass. |
+
+`share` and `stream` v1 cover parts of these contracts. They do not provide the
+Python activity/turn/reader interfaces or the host feed normalizer. Preserve
+those dependencies rather than synthesizing sequence or terminal evidence in
+consumers. See [maintenance](MAINTENANCE.md#python-source-archive) for the
+archive and [the published preview](https://github.com/x0c/sesskit/releases/tag/v0.3.20)
+for the opt-in native build.
+
 ### Native CLI performance follow-up
 
 Profile the public entry points on the installed baseline before optimizing.

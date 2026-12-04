@@ -4,7 +4,7 @@
 
 从磁盘解析并导出本机 **Claude Code**、**Codex CLI**、**Cursor**、**OpenCode**、**Kimi Code**、**Pi** 和 **Antigravity** 助手的会话文件，统一成一套 JSON 契约。
 
-这是 **Python 解析库 + JSON 命令行**，不是终端界面，也不是会话管理器。其他工具可调用 `sesskit` CLI，或按公开 JSON Schema 自行实现。
+SessKit 通过 JSON 命令行读取本地历史。可以试用独立的 [**Rust v0.3.20 预发布版**](https://github.com/x0c/sesskit/releases/tag/v0.3.20)，已有 Python 集成继续使用 [**Python v0.3.19**](https://github.com/x0c/sesskit/releases/tag/v0.3.19)。更换依赖前请查看 [Rust 兼容性要求](docs/RUST_CORE_MIGRATION_DESIGN.md#consumer-cutover-gates)。
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
@@ -26,12 +26,18 @@ v0.2.25 及后续版本已包含此能力。
 
 ## 安装
 
-SessKit 尚未上架 PyPI。请在项目的虚拟环境中安装固定发布版本的 wheel。
+**Rust 预发布版：** [下载 v0.3.20](https://github.com/x0c/sesskit/releases/tag/v0.3.20)，适用于 macOS 和 glibc Linux 的 ARM64、x86-64。用 `SHA256SUMS` 校验后，把解压出的 `sesskit` 放入 PATH，无需 Python。使用 Cargo 按固定版本从源码安装：
+
+```bash
+cargo install --locked --git https://github.com/x0c/sesskit --tag v0.3.20 sesskit-cli
+```
+
+**Python 集成：** 请在项目虚拟环境中安装 v0.3.19 wheel。SessKit 尚未上架 PyPI。下文的 Python 安装及接口说明适用于此版本。
 
 需要 **Python 3.10+**。支持的平台：**macOS 与 Linux**（助手历史落在 `~` 下）。不宣称支持 Windows。
 
 ```bash
-python -m pip install --no-index --find-links "https://github.com/x0c/sesskit/releases/expanded_assets/v0.3.17" sesskit
+python -m pip install --no-index --find-links "https://github.com/x0c/sesskit/releases/expanded_assets/v0.3.19" sesskit
 python -m sesskit describe
 ```
 
@@ -66,7 +72,7 @@ sesskit verify --sample 30
 快照命令均输出同一套 JSON envelope：
 
 ```json
-{"ok": true, "data": {...}, "error": null, "meta": {"version": 1, "tool_version": "0.3.17"}}
+{"ok": true, "data": {...}, "error": null, "meta": {"version": 1, "tool_version": "0.3.19"}}
 ```
 
 ## Python API

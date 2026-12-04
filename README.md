@@ -4,7 +4,7 @@
 
 Parse and export local **Claude Code**, **Codex CLI**, **Cursor**, **OpenCode**, **Kimi Code**, **Pi**, and **Antigravity** agent session files from disk into one JSON schema.
 
-SessKit reads local history through a JSON CLI. The source tree builds a standalone **Rust CLI and library**. The latest published release, **v0.3.19**, still uses the Python library and CLI described below. Confirm the version before upgrading an integration; see the [native cutover status](docs/RUST_CORE_MIGRATION_DESIGN.md#cutover-repair-and-acceptance).
+SessKit reads local history through a JSON CLI. Try the standalone [**Rust v0.3.20 preview**](https://github.com/x0c/sesskit/releases/tag/v0.3.20), or use [**Python v0.3.19**](https://github.com/x0c/sesskit/releases/tag/v0.3.19) for existing Python integrations. See the [native compatibility gates](docs/RUST_CORE_MIGRATION_DESIGN.md#consumer-cutover-gates) before replacing a dependency.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
@@ -27,15 +27,13 @@ JSONL protocol and observation budgets. Available in v0.2.25 and later.
 
 ## Install
 
-For the **published Python version**, install the fixed-release wheel in your project's virtual environment. SessKit is not on PyPI.
-
-To test the **Rust source build** on your local machine with Cargo installed:
+**Rust preview:** [Download v0.3.20](https://github.com/x0c/sesskit/releases/tag/v0.3.20) for macOS or glibc Linux (ARM64 or x86-64). Verify the archive with `SHA256SUMS`, then extract `sesskit` into your PATH. No Python is required. To build the pinned release source with Cargo:
 
 ```bash
-cargo install --locked --git https://github.com/x0c/sesskit --branch main sesskit-cli
+cargo install --locked --git https://github.com/x0c/sesskit --tag v0.3.20 sesskit-cli
 ```
 
-The remaining installation and Python API instructions describe the published wheel.
+**Python integration:** Install the v0.3.19 wheel in your virtual environment. SessKit is not on PyPI. The following installation and Python API instructions apply to this release.
 
 Requires **Python 3.10+**. Supported platforms: **macOS and Linux** (agents store history under `~`). Not claimed on Windows.
 
