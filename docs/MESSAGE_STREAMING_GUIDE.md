@@ -117,6 +117,17 @@ The schema is `sesskit.message-stream/v1`, shipped in both schema directories.
    exit code. `outcome` on checkpoints is the selected source's last evidenced
    historical turn, never process liveness; EOF alone is never success evidence.
 
+**Rust preview limitation (Codex history follow).** A bounded test opened a
+pending session, then appended a native `task_complete` record without
+restarting the observer. It delivered the terminal reply but checkpointed
+`pending`; a fresh `show` of the exact same history returned `done`. The Rust
+observer currently captures outcome at open even while transcript records
+advance. Do not use that field for completion decisions during a long-lived
+Rust follow. The [follow acceptance gate](ABSTRACTION_REDESIGN.md#rust-implementation-boundary)
+requires outcome to advance with complete native records and to agree with a
+fresh read at the same revision, including aborts and resume. Re-scanning the
+whole history per append would undo the bounded-tail read benefit.
+
 The retained display window is 1–200 events (default 200), not a full transcript.
 `truncated` reports tail/eviction/budget limits. Retained existing reader indexes
 have their own memory contracts. Multiple updates to one key in a poll coalesce to
