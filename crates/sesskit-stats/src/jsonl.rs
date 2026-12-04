@@ -171,16 +171,22 @@ impl<'a> Raw<'a> {
     }
 }
 
-/// End (exclusive) of the string starting at `i` (on its opening quote);
-/// jumps between quotes and backslashes with SIMD search.
-fn string_end(line: &[u8], mut i: usize) -> Option<usize> {
-    i += 1;
-    while i < line.len() {
-        let at = i + memchr::memchr2(b'"', b'\\', &line[i..])?;
-        if line[at] == b'"' {
+/// End (exclusive) of a string. Only a backslash run immediately before
+/// a quote can affect the delimiter, so escaped newlines and tabs are skipped
+/// by the same SIMD quote search as ordinary text.
+fn string_end(line: &[u8], i: usize) -> Option<usize> {
+    let start = i + 1;
+    let mut remaining = start;
+    while remaining < line.len() {
+        let at = remaining + memchr::memchr(b'"', &line[remaining..])?;
+        let mut run = at;
+        while run > start && line[run - 1] == b'\\' {
+            run -= 1;
+        }
+        if (at - run) % 2 == 0 {
             return Some(at + 1);
         }
-        i = at + 2;
+        remaining = at + 1;
     }
     None
 }
@@ -320,6 +326,20 @@ mod tests {
         assert!(off > 0 && off < body.len());
         // No probe-able timestamps at all: read the whole file.
         assert_eq!(window_offset(b"{\"a\":1}\n{\"b\":2}\n", start), 0);
+    }
+
+    #[test]
+    fn quote_search_handles_odd_and_even_escape_runs() {
+        let cases = [r#"\"quoted\"\\"#, r#"\\\"escaped"#, r#"\n\t\r\u0022"#];
+        for inner in cases {
+            let input = format!(r#"{{"ignored":"{inner}","role":"assistant"}}"#);
+            assert!(serde_json::from_str::<Value>(&input).is_ok());
+            assert_eq!(
+                top_level(input.as_bytes(), [b"role"])[0].and_then(Raw::str),
+                Some("assistant")
+            );
+        }
+        assert_eq!(string_end(br#""unterminated\""#, 0), None);
     }
 
     #[test]

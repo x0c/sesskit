@@ -148,6 +148,7 @@ fn parse_session_file(
     file_mtime: f64,
     size_bytes: u64,
     opts: &ScanOptions,
+    count_loops: bool,
 ) -> Option<SessionInfo> {
     let bytes = std::fs::read(path).ok()?;
     let mut session_id: Option<String> = None;
@@ -336,9 +337,13 @@ fn parse_session_file(
         .chars()
         .take(60)
         .collect();
-    let loop_count = sesskit_stats::loops::claude_from_bytes(&bytes)
-        .ok()
-        .flatten();
+    let loop_count = if count_loops {
+        sesskit_stats::loops::claude_from_bytes(&bytes)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
 
     Some(SessionInfo {
         source: "claude".to_string(),
@@ -373,6 +378,14 @@ impl RuntimeParser for ClaudeParser {
     }
 
     fn scan_sessions(&self, opts: &ScanOptions) -> Result<Vec<SessionInfo>, String> {
+        self.scan_projected(opts, true)
+    }
+
+    fn scan_projected(
+        &self,
+        opts: &ScanOptions,
+        loop_count: bool,
+    ) -> Result<Vec<SessionInfo>, String> {
         let projects = projects_root(&opts.home);
         let mut files = Vec::new();
         collect_jsonl_files(&projects, 1, &mut files);
@@ -385,7 +398,9 @@ impl RuntimeParser for ClaudeParser {
 
         let mut sessions: Vec<SessionInfo> = candidates
             .par_iter()
-            .filter_map(|(path, mtime, size)| parse_session_file(path, *mtime, *size, opts))
+            .filter_map(|(path, mtime, size)| {
+                parse_session_file(path, *mtime, *size, opts, loop_count)
+            })
             .collect();
 
         sessions.sort_by(|a, b| b.mtime.total_cmp(&a.mtime));
@@ -394,6 +409,15 @@ impl RuntimeParser for ClaudeParser {
     }
 
     fn find_exact(&self, id: &str, opts: &ScanOptions) -> Option<SessionInfo> {
+        self.find_exact_projected(id, opts, true)
+    }
+
+    fn find_exact_projected(
+        &self,
+        id: &str,
+        opts: &ScanOptions,
+        loop_count: bool,
+    ) -> Option<SessionInfo> {
         if id.len() != 36 || !id.bytes().all(|c| c == b'-' || c.is_ascii_hexdigit()) {
             return None;
         }
@@ -402,7 +426,9 @@ impl RuntimeParser for ClaudeParser {
         let mut exact = files
             .into_iter()
             .filter(|(path, _, _)| path.file_stem().and_then(|s| s.to_str()) == Some(id))
-            .filter_map(|(path, mtime, size)| parse_session_file(&path, mtime, size, opts))
+            .filter_map(|(path, mtime, size)| {
+                parse_session_file(&path, mtime, size, opts, loop_count)
+            })
             .filter(|session| session.id == id);
         let first = exact.next()?;
         exact.next().is_none().then_some(first)

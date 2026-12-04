@@ -97,11 +97,12 @@ fn select_parsers(runtime: Option<&str>) -> Result<Vec<Box<dyn RuntimeParser>>, 
 fn scan_map(
     parsers: &[Box<dyn RuntimeParser>],
     opts: &ScanOptions,
+    loop_count: bool,
 ) -> (Vec<SessionInfo>, BTreeMap<String, String>) {
     let mut sessions = Vec::new();
     let mut scan_errors = BTreeMap::new();
     for parser in parsers {
-        match parser.scan_sessions(opts) {
+        match parser.scan_projected(opts, loop_count) {
             Ok(mut rows) => sessions.append(&mut rows),
             Err(e) => {
                 scan_errors.insert(parser.id().to_string(), e);
@@ -111,6 +112,11 @@ fn scan_map(
     (sessions, scan_errors)
 }
 
+fn includes_loop_count(fields: Option<&str>, compact: bool) -> bool {
+    parse_fields(fields, compact.then_some(DEFAULT_LIST_FIELDS))
+        .is_none_or(|fields| fields.iter().any(|name| name == "loop_count"))
+}
+
 pub fn run_list(q: &ListQuery) -> Result<serde_json::Value, ApiError> {
     let parsers = select_parsers(q.runtime.as_deref())?;
     let opts = ScanOptions {
@@ -118,7 +124,11 @@ pub fn run_list(q: &ListQuery) -> Result<serde_json::Value, ApiError> {
         include_missing_cwd: q.include_missing_cwd,
         home: q.home.clone(),
     };
-    let (mut all_sessions, scan_errors) = scan_map(&parsers, &opts);
+    let (mut all_sessions, scan_errors) = scan_map(
+        &parsers,
+        &opts,
+        includes_loop_count(q.fields.as_deref(), q.compact),
+    );
     crate::liveness::apply(&mut all_sessions, &q.home);
     let cwd_needle = q.cwd.as_deref().map(str::to_lowercase);
 
@@ -225,6 +235,30 @@ fn find_snippet(messages: &[ConversationMessage], keywords: &[String]) -> Option
     None
 }
 
+fn conversation_matches(messages: &[ConversationMessage], keywords: &[String]) -> bool {
+    if keywords.iter().any(|keyword| keyword.contains('\n')) {
+        let full = messages
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_lowercase();
+        return keywords.iter().all(|keyword| full.contains(keyword));
+    }
+    let mut missing: Vec<_> = keywords
+        .iter()
+        .filter(|keyword| !keyword.is_empty())
+        .collect();
+    for message in messages {
+        let text = message.text.to_lowercase();
+        missing.retain(|keyword| !text.contains(keyword.as_str()));
+        if missing.is_empty() {
+            return true;
+        }
+    }
+    missing.is_empty()
+}
+
 pub fn run_search(q: &SearchQuery) -> Result<serde_json::Value, ApiError> {
     if q.keywords.is_empty() {
         return Err(ApiError::usage("at least one search keyword is required"));
@@ -236,7 +270,11 @@ pub fn run_search(q: &SearchQuery) -> Result<serde_json::Value, ApiError> {
         include_missing_cwd: q.include_missing_cwd,
         home: q.home.clone(),
     };
-    let (mut all_sessions, scan_errors) = scan_map(&parsers, &opts);
+    let (mut all_sessions, scan_errors) = scan_map(
+        &parsers,
+        &opts,
+        includes_loop_count(q.fields.as_deref(), q.compact),
+    );
     crate::liveness::apply(&mut all_sessions, &q.home);
 
     struct Hit {
@@ -247,10 +285,9 @@ pub fn run_search(q: &SearchQuery) -> Result<serde_json::Value, ApiError> {
         snippet: Option<String>,
     }
 
-    let mut hits: Vec<Hit> = Vec::new();
-    for session in all_sessions {
+    let find_hit = |session: &SessionInfo| {
         if q.live_only && !session.live {
-            continue;
+            return None;
         }
         let title = session.resolve_title();
         let haystack = [
@@ -269,43 +306,44 @@ pub fn run_search(q: &SearchQuery) -> Result<serde_json::Value, ApiError> {
         .to_lowercase();
 
         if keywords.iter().all(|kw| haystack.contains(kw.as_str())) {
-            let (score, matched_fields) = score_quick_match(&session, &title, &keywords);
-            hits.push(Hit {
+            let (score, matched_fields) = score_quick_match(session, &title, &keywords);
+            Some(Hit {
                 score,
                 matched_via: "quick",
                 matched_fields,
-                session,
+                session: session.clone(),
                 snippet: None,
-            });
+            })
         } else if q.deep {
-            let Some(parser) = parser_by_id(&session.source) else {
-                continue;
-            };
-            let Ok(messages) = parser.load_conversation(&session, false) else {
-                continue;
-            };
-            let full_text = messages
-                .iter()
-                .map(|m| m.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-                .to_lowercase();
-            if keywords.iter().all(|kw| full_text.contains(kw.as_str())) {
-                let (mut score, mut matched_fields) =
-                    score_quick_match(&session, &title, &keywords);
+            let parser = parser_by_id(&session.source)?;
+            let messages = parser.load_conversation(session, false).ok()?;
+            if conversation_matches(&messages, &keywords) {
+                let (mut score, mut matched_fields) = score_quick_match(session, &title, &keywords);
                 matched_fields.push("conversation".to_string());
                 score += 10;
                 let snippet = find_snippet(&messages, &keywords);
-                hits.push(Hit {
+                Some(Hit {
                     score,
                     matched_via: "deep",
                     matched_fields,
-                    session,
+                    session: session.clone(),
                     snippet,
-                });
+                })
+            } else {
+                None
             }
+        } else {
+            None
         }
-    }
+    };
+    let mut hits: Vec<_> = if q.deep {
+        crate::parsers::map_sessions(&all_sessions, find_hit)
+            .into_iter()
+            .flatten()
+            .collect()
+    } else {
+        all_sessions.iter().filter_map(find_hit).collect()
+    };
 
     hits.sort_by(|a, b| {
         b.score
@@ -371,6 +409,14 @@ fn match_sessions(sessions: Vec<SessionInfo>, ident: &str) -> Vec<SessionInfo> {
 }
 
 pub fn resolve_ref(session_ref: &str, opts: &ScanOptions) -> Result<SessionInfo, ApiError> {
+    resolve_ref_projected(session_ref, opts, true)
+}
+
+pub(crate) fn resolve_ref_projected(
+    session_ref: &str,
+    opts: &ScanOptions,
+    loop_count: bool,
+) -> Result<SessionInfo, ApiError> {
     if session_ref.is_empty() {
         return Err(ApiError::usage("missing session reference"));
     }
@@ -382,17 +428,19 @@ pub fn resolve_ref(session_ref: &str, opts: &ScanOptions) -> Result<SessionInfo,
             )));
         };
         if !ident.is_empty() {
-            if let Some(session) = parser.find_exact(ident, opts) {
+            if let Some(session) = parser.find_exact_projected(ident, opts, loop_count) {
                 return Ok(session);
             }
         } else {
             return Err(ApiError::usage("missing session identifier"));
         }
-        let rows = parser.scan_sessions(opts).map_err(ApiError::not_found)?;
+        let rows = parser
+            .scan_projected(opts, loop_count)
+            .map_err(ApiError::not_found)?;
         match_sessions(rows, ident)
     } else {
         let parsers = registered_parsers();
-        let (rows, _) = scan_map(&parsers, opts);
+        let (rows, _) = scan_map(&parsers, opts, loop_count);
         match_sessions(rows, session_ref)
     };
 
@@ -439,7 +487,11 @@ pub fn run_show(q: &ShowQuery) -> Result<serde_json::Value, ApiError> {
         include_missing_cwd: q.include_missing_cwd,
         home: q.home.clone(),
     };
-    let session = resolve_ref(&q.session_ref, &opts)?;
+    let session = resolve_ref_projected(
+        &q.session_ref,
+        &opts,
+        q.out.is_some() || includes_loop_count(q.fields.as_deref(), q.compact),
+    )?;
     let Some(parser) = parser_by_id(&session.source) else {
         return Err(ApiError::not_found(format!(
             "unregistered runtime: {}",
@@ -458,8 +510,10 @@ pub fn run_show(q: &ShowQuery) -> Result<serde_json::Value, ApiError> {
     };
 
     let mut payload = session.to_cli_payload(None);
-    let msg_json: Vec<serde_json::Value> =
-        shown.iter().map(ConversationMessage::to_cli_json).collect();
+    let msg_json: Vec<_> = shown
+        .into_iter()
+        .map(ConversationMessage::into_cli_json)
+        .collect();
     let shown_len = msg_json.len();
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("messages".to_string(), serde_json::Value::Array(msg_json));
@@ -533,7 +587,7 @@ pub fn run_export(q: &ExportQuery) -> Result<serde_json::Value, ApiError> {
         include_missing_cwd: q.include_missing_cwd,
         home: q.home.clone(),
     };
-    let (all_sessions, scan_errors) = scan_map(&parsers, &opts);
+    let (all_sessions, scan_errors) = scan_map(&parsers, &opts, true);
     let cwd_needle = q.cwd.as_deref().map(str::to_lowercase);
 
     let mut candidates: Vec<SessionInfo> = all_sessions
@@ -570,35 +624,34 @@ pub fn run_export(q: &ExportQuery) -> Result<serde_json::Value, ApiError> {
     let mut load_errors: Vec<serde_json::Value> = Vec::new();
     let mut total_messages_written: usize = 0;
 
-    for session in &candidates {
-        let Some(parser) = parser_by_id(&session.source) else {
-            continue;
-        };
+    let results = crate::parsers::map_sessions(&candidates, |session| {
+        let parser = parser_by_id(&session.source)?;
         let messages = match parser.load_conversation(session, q.include_errors) {
-            Ok(m) => m,
+            Ok(messages) => messages,
             Err(exc) => {
-                load_errors.push(serde_json::json!({
-                    "id": session.id,
-                    "runtime": session.source,
-                    "error": exc.message,
-                }));
-                continue;
+                return Some(Err(serde_json::json!({
+                    "id": session.id, "runtime": session.source, "error": exc.message,
+                })))
             }
         };
-        total_messages_written += messages.len();
+        let count = messages.len();
         let mut payload = session.to_cli_payload(None);
-        let msg_json: Vec<serde_json::Value> = messages
-            .iter()
-            .map(ConversationMessage::to_cli_json)
+        let messages = messages
+            .into_iter()
+            .map(ConversationMessage::into_cli_json)
             .collect();
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert("messages".to_string(), serde_json::Value::Array(msg_json));
-            obj.insert(
-                "message_count_total".to_string(),
-                serde_json::json!(messages.len()),
-            );
+        payload["messages"] = serde_json::Value::Array(messages);
+        payload["message_count_total"] = serde_json::json!(count);
+        Some(Ok((payload, count)))
+    });
+    for result in results.into_iter().flatten() {
+        match result {
+            Ok((payload, count)) => {
+                total_messages_written += count;
+                sessions_out.push(payload);
+            }
+            Err(error) => load_errors.push(error),
         }
-        sessions_out.push(payload);
     }
 
     let range = serde_json::json!({

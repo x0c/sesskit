@@ -10,7 +10,7 @@ use crate::envelope::ApiError;
 use crate::models::ConversationMessage;
 use crate::parsers::{parser_by_id, registered_parsers, ScanOptions};
 use crate::skills::extract_skills_from_events;
-use crate::transcript::{load_events, TranscriptEvent};
+use crate::transcript::{load_event_summary, TranscriptEvent};
 
 #[derive(Debug, Clone)]
 pub struct VerifyQuery {
@@ -133,7 +133,7 @@ pub fn run_verify(q: &VerifyQuery) -> Result<(serde_json::Value, bool), ApiError
         let scanned = if q.sample == 0 {
             Ok(Vec::new())
         } else {
-            parser.scan_sessions(&opts)
+            parser.scan_projected(&opts, false)
         };
         let sessions = match scanned {
             Ok(s) => s,
@@ -161,30 +161,53 @@ pub fn run_verify(q: &VerifyQuery) -> Result<(serde_json::Value, bool), ApiError
         let mut inconclusive = 0usize;
         let mut projection_mismatches = 0usize;
 
-        for session in &sessions {
+        enum Check {
+            Inconclusive,
+            Unreadable,
+            Loaded {
+                events: usize,
+                skills: usize,
+                contiguous: bool,
+                projection: bool,
+            },
+        }
+        let checks = crate::parsers::map_sessions(&sessions, |session| {
             let path = Path::new(&session.path);
             let before = history_signature(path);
             let messages = parser.load_conversation(session, true);
-            let events = load_events(session);
+            let events = load_event_summary(session);
             if before != history_signature(path) {
-                inconclusive += 1;
-                continue;
+                return Check::Inconclusive;
             }
             match (messages, events) {
-                (Ok(messages), Ok(events)) => {
+                (Ok(messages), Ok(events)) => Check::Loaded {
+                    events: events.len(),
+                    skills: extract_skills_from_events(&events).len(),
+                    contiguous: events
+                        .iter()
+                        .enumerate()
+                        .all(|(i, event)| event.seq == i + 1),
+                    projection: covers_conversation(&session.source, &messages, &events),
+                },
+                _ => Check::Unreadable,
+            }
+        });
+        for check in checks {
+            match check {
+                Check::Inconclusive => inconclusive += 1,
+                Check::Unreadable => failures += 1,
+                Check::Loaded {
+                    events,
+                    skills,
+                    contiguous,
+                    projection,
+                } => {
                     loaded += 1;
-                    let seq_ok = events.iter().enumerate().all(|(i, ev)| ev.seq == i + 1);
-                    let projection_ok = covers_conversation(&session.source, &messages, &events);
-                    if !projection_ok {
-                        projection_mismatches += 1;
-                    }
-                    if !seq_ok || !projection_ok {
-                        failures += 1;
-                    }
-                    rt_events += events.len();
-                    rt_skills += extract_skills_from_events(&events).len();
+                    projection_mismatches += usize::from(!projection);
+                    failures += usize::from(!contiguous || !projection);
+                    rt_events += events;
+                    rt_skills += skills;
                 }
-                _ => failures += 1,
             }
         }
         total_inconclusive += inconclusive;

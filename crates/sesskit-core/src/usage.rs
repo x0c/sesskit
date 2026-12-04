@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use sesskit_stats::usage::{self, Counter, Normalized, Observation, Record, Scope, Standing};
 use sesskit_stats::{antigravity, claude, codex, opencode, pi};
 
-use crate::commands::resolve_ref;
+use crate::commands::resolve_ref_projected;
 use crate::envelope::{ApiError, EXIT_ERROR};
 use crate::models::SessionInfo;
 use crate::parsers::ScanOptions;
@@ -299,7 +299,7 @@ pub fn run_usage(q: &UsageQuery) -> Result<Value, ApiError> {
         limit: q.scan_limit,
         include_missing_cwd: q.include_missing_cwd,
     };
-    let session = resolve_ref(&q.session_ref, &opts)?;
+    let session = resolve_ref_projected(&q.session_ref, &opts, false)?;
     let runtime = session.source.as_str();
     let reference = session.key();
     let active = q.active_branch && runtime == "pi";

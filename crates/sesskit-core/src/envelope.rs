@@ -1,5 +1,7 @@
 //! JSON envelope helpers and exit codes for the SessKit CLI.
 
+use std::io::{self, Write};
+
 use serde::Serialize;
 
 pub const API_VERSION: u32 = 1;
@@ -113,6 +115,20 @@ pub fn err(exc: &ApiError) -> Envelope<serde_json::Value> {
         }),
         meta: Meta::default(),
     }
+}
+
+/// Write one newline-terminated JSON document without allocating its rendered bytes.
+pub fn write_json<T: Serialize>(
+    writer: &mut impl Write,
+    payload: &T,
+    compact: bool,
+) -> io::Result<()> {
+    if compact {
+        serde_json::to_writer(&mut *writer, payload)?;
+    } else {
+        serde_json::to_writer_pretty(&mut *writer, payload)?;
+    }
+    writer.write_all(b"\n")
 }
 
 pub fn render_json<T: Serialize>(payload: &T, compact: bool) -> Result<String, serde_json::Error> {

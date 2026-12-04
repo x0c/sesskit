@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+serde = "1"
 serde_json = "1"
 sesskit-core = { path = "../sesskit-core" }
 sesskit-stats = { path = "../sesskit-stats" }

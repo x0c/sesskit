@@ -25,14 +25,67 @@ pub struct ScanOptions {
 pub trait RuntimeParser: Send + Sync {
     fn id(&self) -> &'static str;
     fn scan_sessions(&self, opts: &ScanOptions) -> Result<Vec<SessionInfo>, String>;
+    /// Metadata projection: omitted loop counts must not affect session selection.
+    fn scan_projected(
+        &self,
+        opts: &ScanOptions,
+        _loop_count: bool,
+    ) -> Result<Vec<SessionInfo>, String> {
+        self.scan_sessions(opts)
+    }
     fn find_exact(&self, _id: &str, _opts: &ScanOptions) -> Option<SessionInfo> {
         None
+    }
+    fn find_exact_projected(
+        &self,
+        id: &str,
+        opts: &ScanOptions,
+        _loop_count: bool,
+    ) -> Option<SessionInfo> {
+        self.find_exact(id, opts)
     }
     fn load_conversation(
         &self,
         session: &SessionInfo,
         include_errors: bool,
     ) -> Result<Vec<ConversationMessage>, ApiError>;
+}
+
+/// Process sessions in order with bounded in-flight history cost. Large or
+/// un-sized histories run alone; multiple scans must not each buffer the fleet.
+pub(crate) fn map_sessions<T: Send>(
+    sessions: &[SessionInfo],
+    f: impl Fn(&SessionInfo) -> T + Sync,
+) -> Vec<T> {
+    use rayon::prelude::*;
+    const BATCH_BYTES: u64 = 32 * 1024 * 1024;
+    let width = rayon::current_num_threads().clamp(1, 4);
+    let mut output = Vec::with_capacity(sessions.len());
+    let mut remaining = sessions;
+    while !remaining.is_empty() {
+        let mut bytes = 0u64;
+        let len = remaining
+            .iter()
+            .take(width)
+            .take_while(|s| {
+                bytes = bytes.saturating_add(if s.size_bytes == 0 {
+                    BATCH_BYTES
+                } else {
+                    s.size_bytes
+                });
+                bytes <= BATCH_BYTES
+            })
+            .count()
+            .max(1);
+        let (batch, rest) = remaining.split_at(len);
+        if len == 1 {
+            output.push(f(&batch[0]));
+        } else {
+            output.extend(batch.par_iter().map(&f).collect::<Vec<_>>());
+        }
+        remaining = rest;
+    }
+    output
 }
 
 pub fn registered_parsers() -> Vec<Box<dyn RuntimeParser>> {

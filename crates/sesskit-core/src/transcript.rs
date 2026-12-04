@@ -50,16 +50,46 @@ pub struct TranscriptEvent {
     pub output: Option<Value>,
 }
 
+impl TranscriptEvent {
+    pub(crate) fn into_json(self) -> Value {
+        let mut object = serde_json::Map::new();
+        object.insert("type".into(), self.event_type.into());
+        object.insert("seq".into(), self.seq.into());
+        object.insert("ts".into(), self.ts.into());
+        for (key, text) in [
+            ("text", self.text),
+            ("id", self.id),
+            ("name", self.name),
+            ("kind", self.kind),
+            ("call_id", self.call_id),
+            ("status", self.status),
+        ] {
+            if let Some(text) = text {
+                object.insert(key.into(), Value::String(text));
+            }
+        }
+        if let Some(input) = self.input {
+            object.insert("input".into(), input);
+        }
+        if let Some(output) = self.output {
+            object.insert("output".into(), output);
+        }
+        Value::Object(object)
+    }
+}
+
 struct Sink {
     events: Vec<TranscriptEvent>,
+    keep_output: bool,
     offset: usize,
     previous: Option<(String, Option<String>)>,
 }
 
 impl Sink {
-    fn new() -> Self {
+    fn new(keep_output: bool) -> Self {
         Self {
             events: Vec::new(),
+            keep_output,
             offset: 0,
             previous: None,
         }
@@ -76,7 +106,16 @@ impl Sink {
         Self {
             events: Vec::new(),
             offset: previous.len(),
+            keep_output: true,
             previous: previous_text,
+        }
+    }
+
+    fn output(&self, value: Option<&Value>) -> Option<Value> {
+        if self.keep_output {
+            value.cloned()
+        } else {
+            None
         }
     }
 
@@ -210,11 +249,23 @@ pub fn count_events(events: &[TranscriptEvent]) -> BTreeMap<&'static str, usize>
     counts
 }
 
-fn load_pi_events(path: &str) -> Result<Vec<TranscriptEvent>, ApiError> {
+fn load_pi_events(path: &str, keep_output: bool) -> Result<Vec<TranscriptEvent>, ApiError> {
     let bytes = std::fs::read(path)
         .map_err(|e| ApiError::not_found(format!("cannot read Pi history {path}: {e}")))?;
-    let mut sink = Sink::new();
-    let entries: Vec<_> = jsonl::lines(&bytes, 0).filter_map(jsonl::parse).collect();
+    let mut sink = Sink::new(keep_output);
+    let entries: Vec<_> = jsonl::lines(&bytes, 0)
+        .filter_map(|line| {
+            if !keep_output
+                && line.len() >= 4096
+                && matches!(jsonl::top_level(line,[b"message"])[0],Some(jsonl::Raw::Obj(m))
+                if jsonl::top_level(m,[b"role"])[0].and_then(jsonl::Raw::str) == Some("toolResult"))
+            {
+                sesskit_stats::projection::listing_value(line, "pi_tool_result")
+            } else {
+                jsonl::parse(line)
+            }
+        })
+        .collect();
     for entry in crate::parsers::pi::active_messages(&entries) {
         let Some(msg) = entry.get("message").and_then(Value::as_object) else {
             continue;
@@ -296,7 +347,7 @@ fn load_pi_events(path: &str) -> Result<Vec<TranscriptEvent>, ApiError> {
                     .map(str::to_string);
                 let is_err = msg.get("isError").and_then(Value::as_bool) == Some(true);
                 let status = Some(if is_err { "error" } else { "ok" }.to_string());
-                let output = msg.get("content").cloned();
+                let output = sink.output(msg.get("content"));
                 sink.push_tool_result(ts, call_id, status, output);
             }
             _ => {}
@@ -305,10 +356,10 @@ fn load_pi_events(path: &str) -> Result<Vec<TranscriptEvent>, ApiError> {
     Ok(sink.events)
 }
 
-fn load_claude_events(path: &str) -> Result<Vec<TranscriptEvent>, ApiError> {
+fn load_claude_events(path: &str, keep_output: bool) -> Result<Vec<TranscriptEvent>, ApiError> {
     let bytes = std::fs::read(path)
         .map_err(|e| ApiError::not_found(format!("cannot read Claude history {path}: {e}")))?;
-    let mut sink = Sink::new();
+    let mut sink = Sink::new(keep_output);
     append_claude_events(&bytes, &mut sink);
     Ok(sink.events)
 }
@@ -351,7 +402,12 @@ fn append_claude_events(bytes: &[u8], sink: &mut Sink) {
                                 .map(str::to_string);
                             let is_err = b.get("is_error").and_then(Value::as_bool) == Some(true);
                             let status = Some(if is_err { "error" } else { "ok" }.to_string());
-                            sink.push_tool_result(ts, call_id, status, b.get("content").cloned());
+                            sink.push_tool_result(
+                                ts,
+                                call_id,
+                                status,
+                                sink.output(b.get("content")),
+                            );
                         }
                     }
                 }
@@ -392,17 +448,22 @@ fn append_claude_events(bytes: &[u8], sink: &mut Sink) {
     }
 }
 
-fn load_codex_events(path: &str) -> Result<Vec<TranscriptEvent>, ApiError> {
+fn load_codex_events(path: &str, keep_output: bool) -> Result<Vec<TranscriptEvent>, ApiError> {
     let bytes = std::fs::read(path)
         .map_err(|e| ApiError::not_found(format!("cannot read Codex history {path}: {e}")))?;
-    let mut sink = Sink::new();
+    let mut sink = Sink::new(keep_output);
     append_codex_events(&bytes, &mut sink);
     Ok(sink.events)
 }
 
 fn append_codex_events(bytes: &[u8], sink: &mut Sink) {
     for line in jsonl::lines(bytes, 0) {
-        let Some(entry) = jsonl::parse(line) else {
+        let parsed = if sink.keep_output {
+            jsonl::parse(line)
+        } else {
+            sesskit_stats::projection::listing_value(line, "codex_summary")
+        };
+        let Some(entry) = parsed else {
             continue;
         };
         let Some(payload) = entry.get("payload").and_then(Value::as_object) else {
@@ -471,18 +532,21 @@ fn append_codex_events(bytes: &[u8], sink: &mut Sink) {
                     .get("call_id")
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                sink.push_tool_result(ts, call_id, None, payload.get("output").cloned());
+                sink.push_tool_result(ts, call_id, None, sink.output(payload.get("output")));
             }
             _ => {}
         }
     }
 }
 
-fn load_antigravity_events(path: &str) -> Result<Vec<TranscriptEvent>, ApiError> {
+fn load_antigravity_events(
+    path: &str,
+    keep_output: bool,
+) -> Result<Vec<TranscriptEvent>, ApiError> {
     use crate::parsers::{antigravity as ag, antigravity_errors};
     let bytes = std::fs::read(path)
         .map_err(|e| ApiError::not_found(format!("cannot read Antigravity history {path}: {e}")))?;
-    let mut sink = Sink::new();
+    let mut sink = Sink::new(keep_output);
     let mut pending = std::collections::VecDeque::<(Option<i64>, String)>::new();
     for (line, entry) in antigravity_errors::rows(Path::new(path), &bytes).enumerate() {
         let ts = parse_json_timestamp(entry.get("timestamp"))
@@ -542,8 +606,9 @@ fn load_antigravity_events(path: &str) -> Result<Vec<TranscriptEvent>, ApiError>
                     .and_then(|index| pending.remove(index))
                     .or_else(|| pending.pop_front())
                     .map(|(_, id)| id);
-                let output = entry.get("content").or_else(|| entry.get("error")).cloned();
-                if id.is_some() || output.is_some() {
+                let raw_output = entry.get("content").or_else(|| entry.get("error"));
+                if id.is_some() || raw_output.is_some() {
+                    let output = sink.output(raw_output);
                     let result = match status {
                         "DONE" => Some("ok".into()),
                         "ERROR" | "INVALID" => Some("error".into()),
@@ -574,13 +639,24 @@ pub(crate) fn append_jsonl_events(
 
 /// Load unified transcript events (`sesskit.transcript/v1`) for any runtime session.
 pub fn load_events(session: &SessionInfo) -> Result<Vec<TranscriptEvent>, ApiError> {
+    load_events_with_output(session, true)
+}
+
+pub(crate) fn load_event_summary(session: &SessionInfo) -> Result<Vec<TranscriptEvent>, ApiError> {
+    load_events_with_output(session, false)
+}
+
+fn load_events_with_output(
+    session: &SessionInfo,
+    keep_output: bool,
+) -> Result<Vec<TranscriptEvent>, ApiError> {
     match session.source.as_str() {
-        "pi" => load_pi_events(&session.path),
-        "claude" => load_claude_events(&session.path),
-        "codex" => load_codex_events(&session.path),
-        "antigravity" => load_antigravity_events(&session.path),
-        "opencode" => sqlite::opencode_events(session),
-        "cursor" => sqlite::cursor_events(session),
+        "pi" => load_pi_events(&session.path, keep_output),
+        "claude" => load_claude_events(&session.path, keep_output),
+        "codex" => load_codex_events(&session.path, keep_output),
+        "antigravity" => load_antigravity_events(&session.path, keep_output),
+        "opencode" => sqlite::opencode_events(session, keep_output),
+        "cursor" => sqlite::cursor_events(session, keep_output),
         _ => {
             // Kimi retains its documented plain-text projection.
             let Some(parser) = parser_by_id(&session.source) else {
@@ -590,7 +666,7 @@ pub fn load_events(session: &SessionInfo) -> Result<Vec<TranscriptEvent>, ApiErr
                 )));
             };
             let messages = parser.load_conversation(session, true)?;
-            let mut sink = Sink::new();
+            let mut sink = Sink::new(keep_output);
             for m in messages {
                 let et = if m.role == "user" {
                     "user_message"
@@ -645,7 +721,7 @@ pub fn run_share(q: &ShareQuery) -> Result<serde_json::Value, ApiError> {
         );
         obj.insert(
             "events".to_string(),
-            serde_json::to_value(&events).unwrap_or_default(),
+            Value::Array(events.into_iter().map(TranscriptEvent::into_json).collect()),
         );
         obj.insert("event_count".to_string(), serde_json::json!(event_count));
         obj.insert(
@@ -693,4 +769,29 @@ pub fn run_share(q: &ShareQuery) -> Result<serde_json::Value, ApiError> {
         obj.insert("events_omitted".to_string(), serde_json::json!(true));
     }
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_events_preserve_semantic_fields_and_sequence() {
+        let input = format!(
+            "{}\n",
+            serde_json::json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c","output":"x".repeat(65536)}})
+        );
+        let mut full = Sink::new(true);
+        let mut compact = Sink::new(false);
+        append_codex_events(input.as_bytes(), &mut full);
+        append_codex_events(input.as_bytes(), &mut compact);
+        assert_eq!(full.events.len(), 1);
+        assert_eq!(compact.events.len(), 1);
+        let event = full.events.pop().unwrap();
+        let serde_value = serde_json::to_value(&event).unwrap();
+        assert_eq!(event.into_json(), serde_value);
+        let mut summary = serde_value;
+        summary.as_object_mut().unwrap().remove("output");
+        assert_eq!(compact.events.pop().unwrap().into_json(), summary);
+    }
 }

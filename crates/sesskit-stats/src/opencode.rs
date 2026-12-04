@@ -64,20 +64,10 @@ pub fn db_paths(home: &Path) -> Vec<PathBuf> {
     out
 }
 
-struct Row {
-    session: String,
-    id: String,
-    time_created: Option<i64>,
-    data: String,
-    /// v2 `seq` (ordering key of the reference); v1 rows use time order.
-    seq: Option<i64>,
-    row_type: Option<String>,
-}
-
 /// `collect_opencode_observations` for one message row, reading only the
 /// top-level fields it needs (`tokens`, `cost`, `modelID`, `model.id`, ids).
-fn observe(row: &Row, ts: Option<f64>, out: &mut Vec<Observation>) {
-    let data = row.data.as_bytes();
+fn observe(data: &str, row_id: &str, ts: Option<f64>, out: &mut Vec<Observation>) {
+    let data = data.as_bytes();
     let [tokens, cost, model_id, model, id, message_id, message_id2] = jsonl::top_level(
         data,
         [
@@ -146,7 +136,7 @@ fn observe(row: &Row, ts: Option<f64>, out: &mut Vec<Observation>) {
         }
     };
     let mid: Option<String> = match id {
-        None => Some(row.id.clone()),
+        None => Some(row_id.to_owned()),
         some => pick(some)
             .or_else(|| pick(message_id))
             .or_else(|| pick(message_id2))
@@ -165,7 +155,7 @@ fn observe(row: &Row, ts: Option<f64>, out: &mut Vec<Observation>) {
         _ => None,
     };
     out.push(Observation {
-        record: format!("message:{}", row.id),
+        record: format!("message:{row_id}"),
         scope: Scope::Message,
         counter: Counter::Absolute,
         response_id: None,
@@ -222,22 +212,14 @@ pub fn read_observations(db: &Path, id: &str) -> Result<Vec<Observation>, rusqli
         let mut seen = false;
         while let Some(row) = rows.next()? {
             seen = true;
-            let Some(data) = row.get::<_, Option<String>>(2)? else {
+            let Some(data) = text_column(row, 2)? else {
                 continue;
             };
-            let item = Row {
-                session: String::new(),
-                id: row.get(0)?,
-                time_created: row.get(1)?,
-                data,
-                seq: None,
-                row_type: None,
+            let Some(mid) = text_column(row, 0)? else {
+                continue;
             };
-            observe(
-                &item,
-                item.time_created.map(|ms| ms as f64 / 1000.0),
-                &mut observations,
-            );
+            let ts = row.get::<_, Option<i64>>(1)?.map(|ms| ms as f64 / 1000.0);
+            observe(data, mid, ts, &mut observations);
         }
         if seen {
             return Ok(observations);
@@ -302,104 +284,206 @@ pub fn read(db: &Path, window: &Window) -> Vec<SessionStats> {
         .collect()
 }
 
-/// Rows of one group of sessions on its own read-only connection.
+fn text_column<'row>(
+    row: &'row rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<Option<&'row str>> {
+    match row.get_ref(column)? {
+        rusqlite::types::ValueRef::Null => Ok(None),
+        value => value.as_str().map(Some).map_err(Into::into),
+    }
+}
+
+struct PendingSession {
+    builder: Builder,
+    v2: Vec<(Option<i64>, String, Observation)>,
+    sequenced: bool,
+}
+
+impl PendingSession {
+    fn finish(mut self, window: &Window) -> SessionStats {
+        if self.sequenced {
+            self.v2
+                .sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        }
+        self.builder
+            .observations
+            .extend(self.v2.into_iter().map(|(_, _, observation)| observation));
+        self.builder.finish(window)
+    }
+}
+
+/// Read indexed rows on a private connection and keep only compact observations.
+/// V2 usage retains seq/id ordering without holding the original message bodies.
 fn read_chunk(
     db: &Path,
     sessions: &[(String, Option<String>, bool)],
     since: i64,
     window: &Window,
 ) -> Vec<SessionStats> {
-    let mut rows: Vec<Row> = Vec::new();
+    let mut accumulators: Vec<_> = sessions
+        .iter()
+        .map(|(id, dir, v2)| {
+            let mut builder = Builder::new(Runtime::Opencode, id.clone());
+            builder.cwd = dir.clone().filter(|d| !d.is_empty());
+            builder.excluded = cwd_exclusion(builder.cwd.as_deref());
+            builder.loop_count = (window.full && *v2).then_some(0);
+            PendingSession {
+                builder,
+                v2: Vec::new(),
+                sequenced: false,
+            }
+        })
+        .collect();
+    let indices: HashMap<_, _> = sessions
+        .iter()
+        .enumerate()
+        .map(|(index, (id, _, _))| (id.as_str(), index))
+        .collect();
     if let Ok(conn) = Connection::open_with_flags(
         db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) {
         let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
-        // Memory-map the database: large message rows live on overflow pages,
-        // which plain reads copy page by page through system calls.
         let _ = conn.execute_batch("PRAGMA mmap_size = 4294967296;");
-        let fetch = |sql: &str, ids: &[&String], rows: &mut Vec<Row>| {
+        for v2 in [false, true] {
+            let ids: Vec<_> = sessions
+                .iter()
+                .filter(|s| s.2 == v2)
+                .map(|s| s.0.as_str())
+                .collect();
             if ids.is_empty() {
-                return;
+                continue;
             }
             let marks = vec!["?"; ids.len()].join(",");
-            let sql = sql.replace("{ids}", &marks);
-            let Ok(mut stmt) = conn.prepare(&sql) else {
-                return;
+            let columns = if v2 {
+                "session_id,id,time_created,data,seq,type"
+            } else {
+                "session_id,id,time_created,data,NULL,NULL"
             };
-            let mut params: Vec<rusqlite::types::Value> = ids
+            let table = if v2 { "session_message" } else { "message" };
+            let sql = format!("SELECT {columns} FROM {table} WHERE session_id IN ({marks}) AND time_created >= ? ORDER BY session_id,time_created,id");
+            let Ok(mut stmt) = conn.prepare(&sql) else {
+                continue;
+            };
+            let params = ids
                 .iter()
-                .map(|s| rusqlite::types::Value::Text((*s).clone()))
-                .collect();
-            params.push(rusqlite::types::Value::Integer(since));
-            let mapped = stmt.query_map(rusqlite::params_from_iter(params), |r| {
-                Ok(Row {
-                    session: r.get(0)?,
-                    id: r.get(1)?,
-                    time_created: r.get(2)?,
-                    data: r.get(3)?,
-                    seq: r.get(4)?,
-                    row_type: r.get(5)?,
-                })
-            });
-            if let Ok(it) = mapped {
-                rows.extend(it.flatten());
-            }
-        };
-        let v1: Vec<&String> = sessions.iter().filter(|s| !s.2).map(|s| &s.0).collect();
-        let v2: Vec<&String> = sessions.iter().filter(|s| s.2).map(|s| &s.0).collect();
-        fetch(
-            "SELECT session_id, id, time_created, data, NULL, NULL FROM message WHERE session_id IN ({ids}) AND time_created >= ? \
-             ORDER BY session_id, time_created ASC, id ASC",
-            &v1,
-            &mut rows,
-        );
-        fetch(
-            // Index order (session, time): sorting the large rows by `seq` in SQL
-            // spills them into a temporary B-tree; order by `seq` below instead.
-            "SELECT session_id, id, time_created, data, seq, type FROM session_message WHERE session_id IN ({ids}) \
-             AND time_created >= ? ORDER BY session_id, time_created ASC, id ASC",
-            &v2,
-            &mut rows,
-        );
-    }
-    let mut by_session: HashMap<&str, Vec<&Row>> = HashMap::new();
-    for r in &rows {
-        by_session.entry(r.session.as_str()).or_default().push(r);
-    }
-    for list in by_session.values_mut() {
-        if list.iter().any(|r| r.seq.is_some()) {
-            list.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.id.cmp(&b.id)));
-        }
-    }
-    sessions
-        .iter()
-        .map(|(id, dir, is_v2)| {
-            let mut b = Builder::new(Runtime::Opencode, id.clone());
-            b.cwd = dir.clone().filter(|d| !d.is_empty());
-            b.excluded = cwd_exclusion(b.cwd.as_deref());
-            let mut loops = 0u64;
-            if let Some(list) = by_session.get(id.as_str()) {
-                for row in list {
-                    let ts = row.time_created.map(|ms| ms as f64 / 1000.0);
-                    if let Some(t) = ts {
-                        b.activity.push(t);
-                    }
-                    if window.full
-                        && *is_v2
-                        && row.row_type.as_deref() == Some("assistant")
-                        && crate::opencode_list::is_valid_assistant_raw(&row.data)
+                .map(|s| s as &dyn rusqlite::ToSql)
+                .chain(std::iter::once(&since as &dyn rusqlite::ToSql));
+            let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(params)) else {
+                continue;
+            };
+            let mut one = Vec::with_capacity(1);
+            while let Ok(Some(row)) = rows.next() {
+                let (Ok(Some(sid)), Ok(Some(mid)), Ok(time), Ok(Some(data))) = (
+                    text_column(row, 0),
+                    text_column(row, 1),
+                    row.get::<_, Option<i64>>(2),
+                    text_column(row, 3),
+                ) else {
+                    continue;
+                };
+                let Some(session) = indices.get(sid).and_then(|&i| accumulators.get_mut(i)) else {
+                    continue;
+                };
+                let Ok(seq) = row.get::<_, Option<i64>>(4) else {
+                    continue;
+                };
+                session.sequenced |= seq.is_some();
+                let ts = time.map(|ms| ms as f64 / 1000.0);
+                if let Some(ts) = ts {
+                    session.builder.activity.push(ts);
+                }
+                if let Some(loops) = session.builder.loop_count.as_mut() {
+                    if matches!(text_column(row, 5), Ok(Some("assistant")))
+                        && crate::opencode_list::is_valid_assistant_raw(data)
                     {
-                        loops += 1;
+                        *loops += 1;
                     }
-                    observe(row, ts, &mut b.observations);
-                    b.examined += row.data.len() as u64;
+                }
+                session.builder.examined += data.len() as u64;
+                if v2 {
+                    observe(data, mid, ts, &mut one);
+                    if let Some(observation) = one.pop() {
+                        session.v2.push((seq, mid.to_owned(), observation));
+                    }
+                } else {
+                    observe(data, mid, ts, &mut session.builder.observations);
                 }
             }
-            if window.full && *is_v2 {
-                b.loop_count = Some(loops);
+        }
+    }
+    accumulators.into_iter().map(|s| s.finish(window)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn indexed_stats_keep_timing_usage_and_loop_facts() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "sesskit-opencode-stats-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let db = dir.join("opencode.db");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch("CREATE TABLE session_v2(id TEXT PRIMARY KEY,directory TEXT,parent_id TEXT,time_archived INTEGER,time_updated INTEGER);
+                CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,time_created INTEGER,seq INTEGER,data TEXT);
+                CREATE INDEX sm_time ON session_message(session_id,time_created,id);").unwrap();
+            conn.execute(
+                "INSERT INTO session_v2 VALUES ('s',?1,NULL,NULL,3000)",
+                [dir.to_str().unwrap()],
+            )
+            .unwrap();
+            let rows = [
+                (
+                    "assistant",
+                    3000,
+                    1,
+                    json!({"finish":"stop","tokens":{"input":30,"output":6},"model":{"id":"model-a"},"content":[{"type":"tool","state":{"output":"x".repeat(1024*1024)}}]}),
+                ),
+                ("user", 2000, 0, json!({"text":"hello"})),
+                (
+                    "assistant",
+                    2500,
+                    2,
+                    json!({"finish":"stop","tokens":{"input":20,"output":5},"model":{"id":"model-b"}}),
+                ),
+            ];
+            for (role, ts, seq, data) in rows {
+                conn.execute(
+                    "INSERT INTO session_message VALUES (?1,'s',?2,?3,?4,?5)",
+                    rusqlite::params![seq.to_string(), role, ts, seq, data.to_string()],
+                )
+                .unwrap();
             }
-            b.finish(window)
-        })
-        .collect()
+        }
+        let window = Window {
+            start: 0.0,
+            end: 4.0,
+            full: true,
+        };
+        let stats = read(&db, &window).pop().unwrap();
+        assert_eq!(stats.activity, [2.0, 2.5, 3.0]);
+        assert_eq!(stats.window_tokens, 61);
+        assert_eq!(stats.loop_count, Some(2));
+        assert!(stats.examined > 1024 * 1024);
+        assert_eq!(
+            read_observations(&db, "s")
+                .unwrap()
+                .iter()
+                .map(|o| o.ts)
+                .collect::<Vec<_>>(),
+            [Some(3.0), Some(2.5)]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

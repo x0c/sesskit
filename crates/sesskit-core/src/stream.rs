@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::commands::resolve_ref;
+use crate::commands::resolve_ref_projected;
 use crate::envelope::{ApiError, EXIT_ERROR};
 use crate::models::{status_label, SessionInfo};
 use crate::parsers::ScanOptions;
@@ -36,7 +36,7 @@ pub struct StreamQuery {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct StreamRecord {
+pub struct StreamRecord<E = Value> {
     pub schema: &'static str,
     pub session: String,
     pub seq: usize,
@@ -47,7 +47,7 @@ pub struct StreamRecord {
     pub state: &'static str,
     pub history_state: &'static str,
     pub key: Option<String>,
-    pub event: Option<Value>,
+    pub event: Option<E>,
     pub complete: Option<bool>,
     pub reason: Option<String>,
     pub gap: bool,
@@ -57,7 +57,12 @@ pub struct StreamRecord {
     pub error: Option<Value>,
 }
 
-fn record(session: &str, generation: &str, state: &'static str, ty: &'static str) -> StreamRecord {
+fn record<E>(
+    session: &str,
+    generation: &str,
+    state: &'static str,
+    ty: &'static str,
+) -> StreamRecord<E> {
     StreamRecord {
         schema: STREAM_SCHEMA_ID,
         session: session.to_owned(),
@@ -89,7 +94,7 @@ pub fn stream_error_record(session_ref: &str, exc: &ApiError) -> StreamRecord {
     } else {
         session_ref
     };
-    let mut out = record(session, "unavailable", "unavailable", "end");
+    let mut out: StreamRecord = record(session, "unavailable", "unavailable", "end");
     out.seq = 1;
     out.reason = Some("error".into());
     out.error = Some(error_payload(exc));
@@ -195,17 +200,10 @@ fn prefix_hash(events: &[Value], count: usize) -> Option<u64> {
 }
 
 fn snapshot(session: &SessionInfo) -> Result<Vec<Value>, ApiError> {
-    event_values(&load_events(session)?)
-}
-
-fn event_values(events: &[TranscriptEvent]) -> Result<Vec<Value>, ApiError> {
-    events
-        .iter()
-        .map(|event: &TranscriptEvent| {
-            serde_json::to_value(event)
-                .map_err(|e| ApiError::new("encode_error", e.to_string(), EXIT_ERROR))
-        })
-        .collect()
+    Ok(load_events(session)?
+        .into_iter()
+        .map(TranscriptEvent::into_json)
+        .collect())
 }
 
 // Codex/Claude append ordered JSONL. Retain the last complete offset and
@@ -282,6 +280,26 @@ fn serialize(mut rec: StreamRecord, seq: usize) -> Vec<u8> {
     line
 }
 
+struct BudgetBuffer<'a> {
+    bytes: &'a mut Vec<u8>,
+    limit: usize,
+}
+
+impl Write for BudgetBuffer<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
+            return Err(io::Error::other(
+                "stream record exceeds remaining byte budget",
+            ));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 struct Output<'a, W> {
     writer: &'a mut W,
     seq: usize,
@@ -354,7 +372,7 @@ pub fn run_stream<W: Write>(q: &StreamQuery, writer: &mut W) -> Result<(), ApiEr
         include_missing_cwd: q.include_missing_cwd,
         home: q.home.clone(),
     };
-    let session = resolve_ref(&q.session_ref, &opts)?;
+    let session = resolve_ref_projected(&q.session_ref, &opts, false)?;
     let key = session.key();
     let status = status_label(&session.status_tag);
     let outcome = json!({"status": status, "evidence": {"origin": if status == "unknown" { "unknown" } else { "native" }}});
@@ -413,6 +431,7 @@ pub fn run_stream<W: Write>(q: &StreamQuery, writer: &mut W) -> Result<(), ApiEr
     let mut polls = 0;
     let mut emitted = 0;
     let mut truncated = false;
+    let mut line = Vec::with_capacity(4096);
     let reason = 'observe: loop {
         polls += 1;
         if needs_reset {
@@ -435,17 +454,37 @@ pub fn run_stream<W: Write>(q: &StreamQuery, writer: &mut W) -> Result<(), ApiEr
             }
             let prev = view.position;
             view.position.index += 1;
-            view.position.digest = next_digest(prev.digest, event);
-            let mut item = view.record("upsert");
+            let mut item = record(
+                view.session,
+                &format!("{:016x}", view.position.generation),
+                view.state,
+                "upsert",
+            );
+            item.seq = output.seq + 1;
             item.key = Some(format!("history:{}", view.position.index));
-            item.event = Some(event.clone());
-            let line = serialize(item, output.seq + 1);
+            item.event = Some(event);
             let (cp, end) = view.terminal(output.seq + 2, "budget_reached", true);
-            if !output.fits(&[&line, &cp, &end]) {
+            line.clear();
+            let remaining = output
+                .max_bytes
+                .saturating_sub(output.bytes)
+                .saturating_sub(cp.len() + end.len());
+            if !output.fits(&[&[], &cp, &end])
+                || crate::envelope::write_json(
+                    &mut BudgetBuffer {
+                        bytes: &mut line,
+                        limit: remaining,
+                    },
+                    &item,
+                    true,
+                )
+                .is_err()
+            {
                 view.position = prev;
                 truncated = true;
                 break 'observe "budget_reached";
             }
+            view.position.digest = next_digest(prev.digest, event);
             output.push(&line).map_err(io_error)?;
             emitted += 1;
         }
@@ -484,7 +523,7 @@ pub fn run_stream<W: Write>(q: &StreamQuery, writer: &mut W) -> Result<(), ApiEr
                     .and_then(|reader| reader.advance(Path::new(&session.path), next.size))
                 {
                     let append = append_jsonl_events(&session.source, &suffix, &events);
-                    events.extend(event_values(&append)?);
+                    events.extend(append.into_iter().map(TranscriptEvent::into_json));
                     view.state = if events.is_empty() {
                         "empty"
                     } else {

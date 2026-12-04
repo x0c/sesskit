@@ -172,8 +172,10 @@ fn read_builder(
         .filter(|c| !c.is_empty())
         .map(str::to_string);
     b.excluded = cwd_exclusion(b.cwd.as_deref());
-    let branch = active_branch(&bytes);
-    if b.excluded.is_none() {
+    let branch = (count_loops || active_only)
+        .then(|| active_branch(&bytes))
+        .flatten();
+    if count_loops && b.excluded.is_none() {
         let has_user = match &branch {
             Some((_, has_user)) => *has_user,
             None => jsonl::lines(&bytes, 0).any(|l| match jsonl::top_level(l, [b"message"])[0] {
@@ -198,31 +200,27 @@ fn read_builder(
         let Some(Raw::Obj(m)) = msg else { continue };
         let [role, mts] = jsonl::top_level(m, [b"role", b"timestamp"]);
         let t = jsonl::raw_ts(ts).or_else(|| jsonl::raw_ts(mts));
-        if let Some(t) = t {
-            let on_branch = match (&branch, id.and_then(Raw::str)) {
-                (Some((ids, _)), Some(id)) => ids.contains(id.as_bytes()),
-                (Some(_), None) => false,
-                (None, _) => true,
-            };
-            if on_branch
-                && matches!(
-                    role.and_then(Raw::str),
-                    Some("user" | "assistant" | "toolResult")
-                )
-            {
-                b.activity.push(t);
-            }
-        }
         let on_branch = match (&branch, id.and_then(Raw::str)) {
             (Some((ids, _)), Some(id)) => ids.contains(id.as_bytes()),
             (Some(_), None) => false,
             (None, _) => true,
         };
+        if count_loops
+            && on_branch
+            && matches!(
+                role.and_then(Raw::str),
+                Some("user" | "assistant" | "toolResult")
+            )
+        {
+            if let Some(t) = t {
+                b.activity.push(t);
+            }
+        }
         if ty.and_then(Raw::str) == Some("message")
             && (!active_only || on_branch)
             && (jsonl::contains(m, b"\"usage\"") || jsonl::contains(m, b"\"model\""))
         {
-            if let Some(item) = jsonl::parse(line) {
+            if let Some(item) = crate::projection::listing_value(line, "pi_usage") {
                 observe(&item, t, &mut b.observations);
             }
         }

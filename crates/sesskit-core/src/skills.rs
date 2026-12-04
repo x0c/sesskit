@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::commands::resolve_ref;
+use crate::commands::resolve_ref_projected;
 use crate::envelope::{ApiError, EXIT_USAGE};
 use crate::models::SessionInfo;
 use crate::parsers::{parser_by_id, registered_parsers, ScanOptions};
-use crate::transcript::{load_events, TranscriptEvent};
+use crate::transcript::{load_event_summary, TranscriptEvent};
 
 pub const SKILLS_SCHEMA_ID: &str = "sesskit.skills/v1";
 
@@ -295,8 +295,8 @@ pub fn run_skills(q: &SkillsQuery) -> Result<serde_json::Value, ApiError> {
             include_missing_cwd: q.include_missing_cwd,
             home: q.home.clone(),
         };
-        let session = resolve_ref(sref, &opts)?;
-        let events = load_events(&session)?;
+        let session = resolve_ref_projected(sref, &opts, false)?;
+        let events = load_event_summary(&session)?;
         let mut invs = extract_skills_from_events(&events);
         if let Some(ref trig) = q.trigger {
             invs.retain(|i| i.trigger == trig.as_str());
@@ -336,11 +336,11 @@ pub fn run_skills(q: &SkillsQuery) -> Result<serde_json::Value, ApiError> {
                     EXIT_USAGE,
                 ));
             };
-            parser.scan_sessions(&opts).unwrap_or_default()
+            parser.scan_projected(&opts, false).unwrap_or_default()
         }
         None => registered_parsers()
             .into_iter()
-            .flat_map(|p| p.scan_sessions(&opts).unwrap_or_default())
+            .flat_map(|p| p.scan_projected(&opts, false).unwrap_or_default())
             .collect(),
     };
 
@@ -365,27 +365,30 @@ pub fn run_skills(q: &SkillsQuery) -> Result<serde_json::Value, ApiError> {
     let mut flat_invocations = Vec::new();
     let mut sessions_with_skills = BTreeSet::new();
 
-    for s in &filtered_sessions {
-        let Ok(events) = load_events(s) else {
-            continue;
+    let batches = crate::parsers::map_sessions(&filtered_sessions, |session| {
+        let Ok(events) = load_event_summary(session) else {
+            return Vec::new();
         };
-        let mut invs = extract_skills_from_events(&events);
-        if let Some(ref trig) = q.trigger {
-            invs.retain(|i| i.trigger == trig.as_str());
+        let mut invocations = extract_skills_from_events(&events);
+        if let Some(ref trigger) = q.trigger {
+            invocations.retain(|i| i.trigger == trigger.as_str());
         }
-        if invs.is_empty() {
+        invocations
+    });
+    for (session, invocations) in filtered_sessions.iter().zip(batches) {
+        if invocations.is_empty() {
             continue;
         }
-        let s_key = s.key();
-        sessions_with_skills.insert(s_key.clone());
-        for inv in invs {
-            let mut row = serde_json::to_value(&inv).unwrap_or_default();
-            if let Some(obj) = row.as_object_mut() {
-                obj.insert("session".to_string(), serde_json::json!(s_key));
-                obj.insert("runtime".to_string(), serde_json::json!(s.source));
+        let key = session.key();
+        sessions_with_skills.insert(key.clone());
+        for invocation in invocations {
+            if q.detail == "invocations" {
+                let mut row = serde_json::to_value(&invocation).unwrap_or_default();
+                row["session"] = serde_json::json!(key);
+                row["runtime"] = serde_json::json!(session.source);
+                flat_invocations.push(row);
             }
-            flat_invocations.push(row);
-            paired.push((s_key.clone(), s.source.clone(), inv));
+            paired.push((key.clone(), session.source.clone(), invocation));
         }
     }
 
@@ -395,7 +398,7 @@ pub fn run_skills(q: &SkillsQuery) -> Result<serde_json::Value, ApiError> {
         "mode": "summary",
         "scanned_sessions": filtered_sessions.len(),
         "sessions_with_skills": sessions_with_skills.len(),
-        "total_invocations": flat_invocations.len(),
+        "total_invocations": paired.len(),
         "summary": summary,
     });
     if q.detail == "invocations" {

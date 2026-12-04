@@ -1,7 +1,7 @@
 //! Safe output paths for export/share — never clobber live history files.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -125,13 +125,6 @@ pub fn atomic_write_json<T: Serialize>(
         ));
     }
 
-    let body = if compact {
-        serde_json::to_string(payload)
-    } else {
-        serde_json::to_string_pretty(payload)
-    }
-    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -140,13 +133,14 @@ pub fn atomic_write_json<T: Serialize>(
     let tmp_path = parent.join(format!(".sesskit-{pid}-{nonce}.tmp"));
 
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp_path)?;
-        file.write_all(body.as_bytes())?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        crate::envelope::write_json(&mut writer, payload, compact)?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
         Ok(())
     })();
 

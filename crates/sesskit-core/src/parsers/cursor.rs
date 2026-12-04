@@ -190,7 +190,7 @@ fn load_store(path: &Path) -> Result<Vec<ConversationMessage>, String> {
         let Ok(bytes) = raw.as_blob() else {
             continue;
         };
-        let Ok(obj) = serde_json::from_slice::<Value>(bytes) else {
+        let Some(obj) = sesskit_stats::projection::listing_value(bytes, "cursor_text") else {
             continue;
         };
         for role in ["user", "assistant"] {
@@ -212,6 +212,14 @@ impl RuntimeParser for CursorParser {
     }
 
     fn scan_sessions(&self, opts: &ScanOptions) -> Result<Vec<SessionInfo>, String> {
+        self.scan_projected(opts, true)
+    }
+
+    fn scan_projected(
+        &self,
+        opts: &ScanOptions,
+        loop_count: bool,
+    ) -> Result<Vec<SessionInfo>, String> {
         let root = chats_root(&opts.home);
         let mut sessions = Vec::new();
         if let Ok(workspaces) = std::fs::read_dir(root) {
@@ -230,13 +238,54 @@ impl RuntimeParser for CursorParser {
         }
         sessions.sort_by(|a, b| b.mtime.total_cmp(&a.mtime));
         sessions.truncate(opts.limit);
-        sessions.par_iter_mut().for_each(|session| {
-            let (_, path) = history_paths(Path::new(&session.path));
-            session.loop_count = sesskit_stats::loops::cursor_from_store(&path)
+        if loop_count {
+            sessions.par_iter_mut().for_each(|session| {
+                let (_, path) = history_paths(Path::new(&session.path));
+                session.loop_count = sesskit_stats::loops::cursor_from_store(&path)
+                    .ok()
+                    .flatten();
+            });
+        }
+        Ok(sessions)
+    }
+
+    fn find_exact(&self, id: &str, opts: &ScanOptions) -> Option<SessionInfo> {
+        self.find_exact_projected(id, opts, true)
+    }
+
+    fn find_exact_projected(
+        &self,
+        id: &str,
+        opts: &ScanOptions,
+        loop_count: bool,
+    ) -> Option<SessionInfo> {
+        if id.len() != 36
+            || !id.bytes().enumerate().all(|(index, byte)| {
+                if matches!(index, 8 | 13 | 18 | 23) {
+                    byte == b'-'
+                } else {
+                    byte.is_ascii_hexdigit()
+                }
+            })
+        {
+            return None;
+        }
+        let mut matches = std::fs::read_dir(chats_root(&opts.home))
+            .ok()?
+            .flatten()
+            .filter(|workspace| workspace.file_type().is_ok_and(|t| t.is_dir()))
+            .filter_map(|workspace| parse_chat(&workspace.path().join(id), opts));
+        let mut first = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        if loop_count {
+            let (_, store) = history_paths(Path::new(&first.path));
+            first.loop_count = sesskit_stats::loops::cursor_from_store(&store)
                 .ok()
                 .flatten();
-        });
-        Ok(sessions)
+        }
+        Some(first)
     }
 
     fn load_conversation(

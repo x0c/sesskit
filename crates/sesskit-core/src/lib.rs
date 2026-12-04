@@ -22,7 +22,7 @@ pub mod usage;
 pub mod verify;
 
 pub use envelope::{
-    err, ok, render_json, ApiError, Envelope, ErrorBody, Meta, API_VERSION, EXIT_AMBIGUOUS,
-    EXIT_ERROR, EXIT_NOT_FOUND, EXIT_OK, EXIT_USAGE, TOOL_VERSION,
+    err, ok, render_json, write_json, ApiError, Envelope, ErrorBody, Meta, API_VERSION,
+    EXIT_AMBIGUOUS, EXIT_ERROR, EXIT_NOT_FOUND, EXIT_OK, EXIT_USAGE, TOOL_VERSION,
 };
 pub use sesskit_stats;

@@ -130,6 +130,7 @@ fn parse_transcript(
     file_mtime: f64,
     size_bytes: u64,
     opts: &ScanOptions,
+    count_loops: bool,
 ) -> Option<SessionInfo> {
     let (cid, root_opt) = conv_id_and_root(path)?;
     let (cwd, is_subagent, native_title) = if let Some(ref root) = root_opt {
@@ -234,9 +235,13 @@ fn parse_transcript(
         .chars()
         .take(60)
         .collect();
-    let loop_count = sesskit_stats::loops::antigravity_from_bytes(&bytes)
-        .ok()
-        .flatten();
+    let loop_count = if count_loops {
+        sesskit_stats::loops::antigravity_from_bytes(&bytes)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
 
     Some(SessionInfo {
         source: "antigravity".to_string(),
@@ -271,6 +276,14 @@ impl RuntimeParser for AntigravityParser {
     }
 
     fn scan_sessions(&self, opts: &ScanOptions) -> Result<Vec<SessionInfo>, String> {
+        self.scan_projected(opts, true)
+    }
+
+    fn scan_projected(
+        &self,
+        opts: &ScanOptions,
+        loop_count: bool,
+    ) -> Result<Vec<SessionInfo>, String> {
         let mut files: Vec<(PathBuf, f64, u64)> =
             sesskit_stats::antigravity::discover(&opts.home, 0.0)
                 .into_iter()
@@ -283,7 +296,7 @@ impl RuntimeParser for AntigravityParser {
 
         let mut sessions: Vec<SessionInfo> = candidates
             .par_iter()
-            .filter_map(|(p, mtime, size)| parse_transcript(p, *mtime, *size, opts))
+            .filter_map(|(p, mtime, size)| parse_transcript(p, *mtime, *size, opts, loop_count))
             .collect();
 
         sessions.sort_by(|a, b| b.mtime.total_cmp(&a.mtime));

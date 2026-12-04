@@ -19,7 +19,7 @@ use sesskit_core::transcript::{run_share, ShareQuery};
 use sesskit_core::upgrade::{run_upgrade, UpgradeQuery};
 use sesskit_core::usage::{run_usage, UsageQuery};
 use sesskit_core::verify::{run_verify, VerifyQuery};
-use sesskit_core::{err, ok, render_json, ApiError, EXIT_ERROR, EXIT_OK, EXIT_USAGE, TOOL_VERSION};
+use sesskit_core::{err, ok, write_json, ApiError, EXIT_ERROR, EXIT_OK, EXIT_USAGE, TOOL_VERSION};
 
 const STATS_DEFAULT_SINCE_SECONDS: f64 = 7.0 * 86_400.0;
 
@@ -507,27 +507,24 @@ fn resolve_home(explicit: Option<PathBuf>) -> Result<PathBuf, ApiError> {
     })
 }
 
-fn emit_ok(data: serde_json::Value, compact: bool) -> ExitCode {
-    let env = ok(data);
-    match render_json(&env, compact) {
-        Ok(text) => {
-            println!("{text}");
-            ExitCode::from(EXIT_OK as u8)
-        }
+fn emit_snapshot<T: serde::Serialize>(env: &T, compact: bool, code: i32) -> ExitCode {
+    use std::io::Write;
+    let mut stdout = std::io::BufWriter::with_capacity(64 * 1024, std::io::stdout().lock());
+    match write_json(&mut stdout, env, compact).and_then(|()| stdout.flush()) {
+        Ok(()) => ExitCode::from(code as u8),
         Err(e) => {
-            eprintln!("sesskit: failed to serialize response: {e}");
+            eprintln!("sesskit: failed to write JSON: {e}");
             ExitCode::from(EXIT_ERROR as u8)
         }
     }
 }
 
+fn emit_ok(data: serde_json::Value, compact: bool) -> ExitCode {
+    emit_snapshot(&ok(data), compact, EXIT_OK)
+}
+
 fn emit_err(exc: &ApiError, compact: bool) -> ExitCode {
-    let env = err(exc);
-    match render_json(&env, compact) {
-        Ok(text) => println!("{text}"),
-        Err(e) => eprintln!("sesskit: failed to serialize error: {e}"),
-    }
-    ExitCode::from(exc.exit_code as u8)
+    emit_snapshot(&err(exc), compact, exc.exit_code)
 }
 
 fn cmd_list(args: &ListArgs) -> Result<(serde_json::Value, bool), ApiError> {
@@ -850,19 +847,7 @@ fn main() -> ExitCode {
 
     if let Commands::Verify(args) = &cli.command {
         return match cmd_verify(args) {
-            Ok((data, compact, code)) => {
-                let env = ok(data);
-                match render_json(&env, compact) {
-                    Ok(text) => {
-                        println!("{text}");
-                        ExitCode::from(code as u8)
-                    }
-                    Err(e) => {
-                        eprintln!("sesskit: failed to serialize response: {e}");
-                        ExitCode::from(EXIT_ERROR as u8)
-                    }
-                }
-            }
+            Ok((data, compact, code)) => emit_snapshot(&ok(data), compact, code),
             Err(e) => emit_err(&e, compact_fallback),
         };
     }

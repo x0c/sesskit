@@ -75,7 +75,7 @@ fn open_part(sink: &mut Sink, part: &Value, role: &str, id: &str, ts: Option<f64
                     ts,
                     call_id,
                     Some(if failed { "error" } else { "ok" }.into()),
-                    state.get(key).cloned(),
+                    sink.output(state.get(key)),
                 );
             }
         }
@@ -195,24 +195,30 @@ fn opencode_v1(conn: &Connection, id: &str, sink: &mut Sink) -> Result<(), ApiEr
     Ok(())
 }
 
-pub(super) fn opencode_events(session: &SessionInfo) -> Result<Vec<TranscriptEvent>, ApiError> {
+pub(super) fn opencode_events(
+    session: &SessionInfo,
+    keep_output: bool,
+) -> Result<Vec<TranscriptEvent>, ApiError> {
     let conn = opencode::connect_ro(Path::new(&session.path)).map_err(unreadable)?;
-    let mut sink = Sink::new();
+    let mut sink = Sink::new(keep_output);
     if !opencode_v2(&conn, &session.id, &mut sink)? {
         opencode_v1(&conn, &session.id, &mut sink)?;
     }
     Ok(sink.events)
 }
 
-pub(super) fn cursor_events(session: &SessionInfo) -> Result<Vec<TranscriptEvent>, ApiError> {
+pub(super) fn cursor_events(
+    session: &SessionInfo,
+    keep_output: bool,
+) -> Result<Vec<TranscriptEvent>, ApiError> {
     let (dir, path) = cursor::history_paths(Path::new(&session.path));
-    let mut sink = Sink::new();
+    let mut sink = Sink::new(keep_output);
     if let Err(error) = cursor_store(&path, &mut sink) {
         let prompts = cursor::prompt_history(&dir);
         if prompts.is_empty() {
             return Err(error);
         }
-        sink = Sink::new();
+        sink = Sink::new(keep_output);
         for text in prompts.into_iter().rev() {
             sink.push_text("user_message", None, text);
         }
@@ -229,7 +235,12 @@ fn result(sink: &mut Sink, id: Option<String>, output: Option<Value>) {
         .as_ref()
         .and_then(|v| v["isError"].as_bool())
         .map(|failed| if failed { "error" } else { "ok" });
-    sink.push_tool_result(None, id, status.map(str::to_owned), output);
+    sink.push_tool_result(
+        None,
+        id,
+        status.map(str::to_owned),
+        if sink.keep_output { output } else { None },
+    );
 }
 
 fn cursor_store(path: &Path, sink: &mut Sink) -> Result<(), ApiError> {
@@ -346,7 +357,7 @@ mod tests {
         for (i, (role, row)) in rows.iter().enumerate() {
             db.execute("INSERT INTO session_message VALUES (CAST(?1 AS TEXT),'sample',?2,?3,1760000000000,?1)",params![i,role,row.to_string()]).unwrap();
         }
-        let mut sink = Sink::new();
+        let mut sink = Sink::new(true);
         assert!(opencode_v2(&db, "sample", &mut sink).unwrap());
         assert_eq!(
             sink.events.iter().map(|e| e.event_type).collect::<Vec<_>>(),
@@ -388,7 +399,7 @@ mod tests {
             .unwrap();
         }
         drop(db);
-        let mut sink = Sink::new();
+        let mut sink = Sink::new(true);
         cursor_store(&path, &mut sink).unwrap();
         assert_eq!(
             sink.events.iter().map(|e| e.event_type).collect::<Vec<_>>(),

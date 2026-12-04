@@ -221,6 +221,20 @@ pub struct ConversationMessage {
 }
 
 impl ConversationMessage {
+    pub fn into_cli_json(self) -> serde_json::Value {
+        let time = self.timestamp.map(format_message_time);
+        serde_json::Value::Object(
+            [
+                ("role".into(), self.role.into()),
+                ("text".into(), serde_json::Value::String(self.text)),
+                ("time".into(), time.into()),
+                ("mtime".into(), self.timestamp.into()),
+            ]
+            .into_iter()
+            .collect(),
+        )
+    }
+
     pub fn to_cli_json(&self) -> serde_json::Value {
         serde_json::json!({
             "role": self.role,

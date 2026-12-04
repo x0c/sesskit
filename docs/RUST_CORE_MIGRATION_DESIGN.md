@@ -381,6 +381,61 @@ provider/subdivision metadata require further ports. Keep those consumers on
 the last published compatible interface while comparing the native output;
 passing format, lint, and Rust smoke tests is not a substitute for that check.
 
+### Native CLI performance follow-up
+
+Profile the public entry points on the installed baseline before optimizing.
+For each targeted operation, compare fresh processes against the same inputs
+and report wall time, CPU time, peak RSS, and the output or its digest. Keep
+provider/network wait separate from clocked local work. Large histories, WAL
+visibility, and the distinction between preview, plain text, and rich events
+must survive the performance changes. Preserve output order, file-write
+atomicity, and bounded stream output. A faster result that drops evidence or
+changes the selected workload does not pass the performance gate.
+
+The follow-up sampled all 14 command entry points in 27 scenarios on macOS
+ARM64. The reference was the previous installed Rust binary (`17c051f`), not
+Python. Three alternating fresh processes per binary used warm filesystem
+caches, fixed statistics time bounds, identical command arguments, and the same
+session references. `xcprof` CPU traces on the expensive cases pointed to
+Codex listing and full-history stats, JSON string scanning, Cursor reference
+resolution, and cloning/encoding large tool results. The 1.36 s online upgrade
+check spent about 20 ms in client CPU; the network path was left unchanged.
+
+| Scenario | Baseline | Repaired |
+|---|---:|---:|
+| List, 100 per runtime | 3.19 s / 498 MiB | 1.86 s / 346 MiB |
+| Search, deep miss | 1.55 s | 1.08 s |
+| Export to file | 1.37 s | 1.03 s |
+| Skills summary | 1.57 s | 1.14 s |
+| Verify, 10 per runtime | 1.39 s | 1.03 s |
+| Stats, seven days | 264 ms | 208 ms |
+| Stats, all available history | 4.10 s / 989 MiB | 3.33 s / 679 MiB |
+| Show, exact Cursor reference | 465 ms / 308 MiB | 33 ms / 10 MiB |
+| Share, large Codex transcript (~42 MB JSON) | 351 ms / 201 MiB | 313 ms / 122 MiB |
+| Usage, Pi records | 188 ms | 129 ms |
+| Performance, OpenCode records | 79 ms | 59 ms |
+| Stream, bounded Codex snapshot | 289 ms / 161 MiB | 216 ms / 122 MiB |
+
+The working changes skip loop counts when the response does not expose them,
+resolve exact Cursor IDs directly, decode only the fields visible to the
+operation, and bound conversation fan-out while preserving the input order.
+OpenCode stats borrow message bytes from SQLite and keep only compact usage
+observations for sequence sorting. Snapshot JSON uses [Serde's writer
+interface](https://docs.serde.rs/serde_json/ser/fn.to_writer.html) with buffering;
+file output retains `fsync` and atomic rename. Stream event encoding stops at
+the remaining byte budget instead of allocating a complete rejected line.
+
+The fixed 31-session fixture preserved content and membership for all tested
+snapshot routes; list/search/export already varied between baseline processes
+when native timestamps tied, so those comparisons normalize only equal-key
+ordering. The previous binary's stream cursor resumed with the same JSONL
+records; an unchanged one-second follow remained at 20 ms CPU. The verified
+all-history live stats result was also identical. Deep search used 12 MiB more
+peak RSS in this comparison, a trade-off of overlapping bounded reads.
+`describe`, `version`, offline `upgrade`, and short Kimi timing were around
+10–13 ms and showed no material difference. Local formatting, strict Clippy,
+release compilation, and all 49 Rust tests passed.
+
 ### M5 acceptance review (2026-12-04)
 
 Source retirement and a local native install are complete. Production cutover

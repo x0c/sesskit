@@ -80,7 +80,13 @@ fn user_message_text(content: Option<&Value>) -> String {
 
 fn parse_entries(bytes: &[u8]) -> Vec<Value> {
     jsonl::lines(bytes, 0)
-        .filter_map(jsonl::parse)
+        .filter_map(|line| {
+            let tool_result = line.len() >= 4096
+                && matches!(jsonl::top_level(line, [b"message"])[0], Some(jsonl::Raw::Obj(m))
+                    if jsonl::top_level(m, [b"role"])[0].and_then(jsonl::Raw::str) == Some("toolResult"));
+            let profile = if tool_result { "pi_tool_result" } else { "pi_list" };
+            sesskit_stats::projection::listing_value(line, profile)
+        })
         .filter(Value::is_object)
         .collect()
 }
@@ -144,16 +150,7 @@ fn parse_session_file(
     opts: &ScanOptions,
 ) -> Option<SessionInfo> {
     let bytes = std::fs::read(path).ok()?;
-    let entries: Vec<Value> = jsonl::lines(&bytes, 0)
-        .filter_map(|line| {
-            let tool_result = line.len() >= 4096
-                && matches!(jsonl::top_level(line, [b"message"])[0], Some(jsonl::Raw::Obj(m))
-                    if jsonl::top_level(m, [b"role"])[0].and_then(jsonl::Raw::str) == Some("toolResult"));
-            let profile = if tool_result { "pi_tool_result" } else { "pi_list" };
-            sesskit_stats::projection::listing_value(line, profile)
-        })
-        .filter(Value::is_object)
-        .collect();
+    let entries = parse_entries(&bytes);
     let header = entries.first()?;
     if header.get("type").and_then(Value::as_str) != Some("session") {
         return None;

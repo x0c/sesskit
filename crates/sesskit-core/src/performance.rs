@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::Value;
 use sesskit_stats::jsonl;
 
-use crate::commands::resolve_ref;
+use crate::commands::resolve_ref_projected;
 use crate::envelope::ApiError;
 use crate::models::SessionInfo;
 use crate::parsers::ScanOptions;
@@ -193,20 +193,25 @@ fn extract_opencode_perf(path: &Path, session_id: &str) -> (usize, Vec<Performan
     ) else {
         return (0, Vec::new());
     };
-    let Ok(rows) = stmt.query_map([session_id], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-        ))
-    }) else {
+    let Ok(mut rows) = stmt.query([session_id]) else {
         return (0, Vec::new());
     };
-
     let mut entries = 0usize;
     let mut records = Vec::new();
-    for (mid, raw) in rows.flatten() {
+    while let Ok(Some(row)) = rows.next() {
+        let Ok(mid) = row.get::<_, String>(0) else {
+            continue;
+        };
+        let Ok(raw) = row.get_ref(1) else {
+            continue;
+        };
+        let data = match raw {
+            rusqlite::types::ValueRef::Text(bytes) => bytes,
+            rusqlite::types::ValueRef::Null => &[],
+            _ => continue,
+        };
         entries += 1;
-        let Ok(data) = serde_json::from_str::<Value>(&raw) else {
+        let Some(data) = sesskit_stats::projection::listing_value(data, "opencode_timing") else {
             continue;
         };
         let Some(t) = data.get("time").and_then(Value::as_object) else {
@@ -361,7 +366,7 @@ pub fn run_performance(q: &PerformanceQuery) -> Result<serde_json::Value, ApiErr
         include_missing_cwd: q.include_missing_cwd,
         home: q.home.clone(),
     };
-    let session = resolve_ref(&q.session_ref, &opts)?;
+    let session = resolve_ref_projected(&q.session_ref, &opts, false)?;
     let history_view = if session.source == "pi" {
         "active_branch"
     } else {

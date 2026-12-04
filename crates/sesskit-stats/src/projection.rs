@@ -8,7 +8,7 @@ use std::fmt;
 
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserializer;
-use serde_json::value::RawValue;
+use serde_json::{value::RawValue, Map, Value};
 
 type Fields = &'static [(&'static str, Selection)];
 
@@ -86,6 +86,28 @@ const CODEX_LIST: Fields = &[
     ),
 ];
 
+const CODEX_SUMMARY: Fields = &[
+    ("type", Raw),
+    ("timestamp", Raw),
+    (
+        "payload",
+        Nested(&[
+            ("type", Raw),
+            ("role", Raw),
+            ("message", Raw),
+            ("content", CONTENT),
+            ("last_agent_message", Raw),
+            ("error", Raw),
+            ("reason", Raw),
+            ("summary", Raw),
+            ("name", Raw),
+            ("call_id", Raw),
+            ("arguments", Raw),
+            ("input", Raw),
+        ]),
+    ),
+];
+
 const PI_FIELDS: Fields = &[
     ("type", Raw),
     ("id", Raw),
@@ -113,8 +135,35 @@ const PI_TOOL_RESULT: Fields = &[
     ("id", Raw),
     ("parentId", Raw),
     ("timestamp", Raw),
-    ("message", Nested(&[("role", Raw), ("timestamp", Raw)])),
+    (
+        "message",
+        Nested(&[
+            ("role", Raw),
+            ("timestamp", Raw),
+            ("toolCallId", Raw),
+            ("call_id", Raw),
+            ("isError", Raw),
+        ]),
+    ),
 ];
+
+const PI_USAGE: Fields = &[
+    ("type", Raw),
+    ("id", Raw),
+    (
+        "message",
+        Nested(&[
+            ("role", Raw),
+            ("usage", Raw),
+            ("model", Raw),
+            ("responseId", Raw),
+            ("response_id", Raw),
+        ]),
+    ),
+];
+
+const CURSOR_TEXT: Fields = &[("role", Raw), ("content", CONTENT)];
+const OPENCODE_TIMING: Fields = &[("time", Raw), ("model", Raw), ("tokens", Raw)];
 
 fn fields(profile: &str) -> Option<Fields> {
     match profile {
@@ -122,8 +171,12 @@ fn fields(profile: &str) -> Option<Fields> {
         "codex_excerpt" => Some(CODEX),
         "opencode_list" => Some(OPENCODE),
         "codex_list" => Some(CODEX_LIST),
+        "codex_summary" => Some(CODEX_SUMMARY),
         "pi_list" => Some(PI_FIELDS),
         "pi_tool_result" => Some(PI_TOOL_RESULT),
+        "pi_usage" => Some(PI_USAGE),
+        "cursor_text" => Some(CURSOR_TEXT),
+        "opencode_timing" => Some(OPENCODE_TIMING),
         _ => None,
     }
 }
@@ -208,14 +261,78 @@ pub fn project_json(raw: &str, profile: &str) -> Option<String> {
     project_value(raw, fields(profile)?).ok()
 }
 
+// The Rust consumer needs a Value; build it directly from the same field
+// selection instead of writing and parsing a temporary JSON document.
+struct ValueProject(Fields);
+
+impl<'de> DeserializeSeed<'de> for ValueProject {
+    type Value = Value;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ValueProject {
+    type Value = Value;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+    fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+    fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Value, M::Error> {
+        let mut out = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            match self.0.iter().find(|(name, _)| *name == key) {
+                Some((_, Raw)) => {
+                    out.insert(key, map.next_value::<Value>()?);
+                }
+                Some((_, Nested(sub))) => {
+                    out.insert(key, map.next_value_seed(ValueProject(sub))?);
+                }
+                None => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Value::Object(out))
+    }
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Value, S::Error> {
+        let mut out = Vec::new();
+        while let Some(value) = seq.next_element_seed(ValueProject(self.0))? {
+            out.push(value);
+        }
+        Ok(Value::Array(out))
+    }
+}
+
+fn project_compact_value(raw: &[u8], fields: Fields) -> Result<Value, serde_json::Error> {
+    let mut deserializer = serde_json::Deserializer::from_slice(raw);
+    let out = deserializer.deserialize_map(ValueProject(fields))?;
+    deserializer.end()?;
+    Ok(out)
+}
+
 /// Decode a compact listing row without materializing unrelated large fields.
-pub fn listing_value(raw: &[u8], profile: &str) -> Option<serde_json::Value> {
+pub fn listing_value(raw: &[u8], profile: &str) -> Option<Value> {
     if raw.len() >= 4096 {
-        if let Some(projected) = std::str::from_utf8(raw)
-            .ok()
-            .and_then(|s| project_json(s, profile))
-        {
-            if let Ok(value) = serde_json::from_str(&projected) {
+        if let Some(fields) = fields(profile) {
+            if let Ok(value) = project_compact_value(raw, fields) {
                 return Some(value);
             }
         }

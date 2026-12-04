@@ -184,6 +184,7 @@ fn parse_session_file(
     size_bytes: u64,
     index: &HashMap<String, String>,
     opts: &ScanOptions,
+    count_loops: bool,
 ) -> Option<SessionInfo> {
     let bytes = std::fs::read(path).ok()?;
     let mut session_id: Option<String> = None;
@@ -340,9 +341,13 @@ fn parse_session_file(
         .chars()
         .take(60)
         .collect();
-    let loop_count = sesskit_stats::loops::codex_from_bytes(&bytes)
-        .ok()
-        .flatten();
+    let loop_count = if count_loops {
+        sesskit_stats::loops::codex_from_bytes(&bytes)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
 
     Some(SessionInfo {
         source: "codex".to_string(),
@@ -377,6 +382,14 @@ impl RuntimeParser for CodexParser {
     }
 
     fn scan_sessions(&self, opts: &ScanOptions) -> Result<Vec<SessionInfo>, String> {
+        self.scan_projected(opts, true)
+    }
+
+    fn scan_projected(
+        &self,
+        opts: &ScanOptions,
+        loop_count: bool,
+    ) -> Result<Vec<SessionInfo>, String> {
         let root = codex_home(&opts.home).join("sessions");
         let index = load_session_index(&opts.home);
         let mut files = Vec::new();
@@ -395,7 +408,9 @@ impl RuntimeParser for CodexParser {
             let (batch, rest) = remaining.split_at(batch_size.min(remaining.len()));
             let found: Vec<_> = batch
                 .par_iter()
-                .map(|(path, mtime, size)| parse_session_file(path, *mtime, *size, &index, opts))
+                .map(|(path, mtime, size)| {
+                    parse_session_file(path, *mtime, *size, &index, opts, loop_count)
+                })
                 .collect();
             sessions.extend(found.into_iter().flatten());
             remaining = rest;
@@ -405,6 +420,15 @@ impl RuntimeParser for CodexParser {
     }
 
     fn find_exact(&self, id: &str, opts: &ScanOptions) -> Option<SessionInfo> {
+        self.find_exact_projected(id, opts, true)
+    }
+
+    fn find_exact_projected(
+        &self,
+        id: &str,
+        opts: &ScanOptions,
+        loop_count: bool,
+    ) -> Option<SessionInfo> {
         if id.len() != 36
             || !id.bytes().enumerate().all(|(i, b)| {
                 if matches!(i, 8 | 13 | 18 | 23) {
@@ -427,7 +451,9 @@ impl RuntimeParser for CodexParser {
                     .and_then(|s| s.to_str())
                     .is_some_and(|stem| stem.ends_with(id) || stem.contains(&rollout_suffix))
             })
-            .filter_map(|(path, mtime, size)| parse_session_file(&path, mtime, size, &index, opts))
+            .filter_map(|(path, mtime, size)| {
+                parse_session_file(&path, mtime, size, &index, opts, loop_count)
+            })
             .filter(|session| session.id == id)
             .max_by(|a, b| a.mtime.total_cmp(&b.mtime))
     }
@@ -446,7 +472,7 @@ impl RuntimeParser for CodexParser {
         let mut messages: Vec<ConversationMessage> = Vec::new();
 
         for line in jsonl::lines(&bytes, 0) {
-            let Some(entry) = jsonl::parse(line) else {
+            let Some(entry) = sesskit_stats::projection::listing_value(line, "codex_list") else {
                 continue;
             };
             let Some(payload) = entry.get("payload").filter(|p| p.is_object()) else {
