@@ -5,6 +5,8 @@ are tracked below; an unchecked step is not a delivered capability.
 
 ## Decision and boundaries
 
+> **Superseded direction (2026-12-04):** The original selective-acceleration scope below was superseded by the owner's decision to rewrite SessKit completely in Rust (`sesskit-core` + standalone `sesskit` CLI binary) and ultimately retire the Python implementation. See [Full Rust rewrite and Python retirement](#full-rust-rewrite-and-python-retirement-adopted-2026-12-04) for the active roadmap; the historical v0.3.0–v0.3.1 acceptance records below remain intact.
+
 Gradually replace performance-critical SessKit internals with one reusable Rust
 core. Extend the existing `crates/sesskit-stats` implementation rather than
 starting another runtime parser in a consumer. Keep the public Python API,
@@ -322,4 +324,21 @@ During transition, the repository root `Cargo.toml` acts as both the Cargo works
 - Keep existing Python tests, Maturin native wheel builds, and `cargo test --locked --manifest-path crates/sesskit-stats/Cargo.toml` passing at every milestone until M5.
 - Every migrated command must pass black-box JSON envelope, exit code, and error-path parity against the Python CLI before being marked complete.
 - Never silently drop abnormal endings or map error-bearing completion markers to `STATUS_DONE`.
+
+### Rewrite progress and parity nuances (verified 2026-12-04)
+
+- [x] **M1 (`654ce09`)**: Root `Cargo.toml` upgraded to a mixed root-package + Cargo workspace (`sesskit-core`, `sesskit-cli`, `sesskit-stats`, root `sesskit-python`); removed redundant `crates/sesskit-stats/Cargo.lock`; implemented `envelope`, `timeutil`, `paths`, `stats`, `describe` and standalone `sesskit` binary (`version`, `describe`, `stats`), plus black-box parity suite `tests/test_rust_cli_parity.py`.
+- [x] **M2 (`c148f9e`, `7c25e96`)**: Ported all 7 runtime parsers (`claude`, `codex`, `opencode`, `kimi`, `cursor`, `pi`, `antigravity`) and `list`, `search`, `show`, `export` to `sesskit-core` and `sesskit-cli`. Release cold `list` across all 7 runtimes (101 sessions, no L2 cache) measured 0.969 s.
+- [x] **M3 (`8f1082a`)**: Implemented `share` (`sesskit.transcript/v1`), `skills` (`sesskit.skills/v1`), and `verify` in `sesskit-core` and `sesskit-cli`. Verified 37 Rust tests, 0 Clippy warnings (`--workspace --all-targets -- -D warnings`), 17/17 black-box parity tests, and live release `verify --sample 10` (51 sessions, 15,564 events, 63 skills, 0 failures in 1.608 s).
+- [ ] **M4**: Port `usage`, `performance`, `stream` (JSONL live observation + history degradation), and native `upgrade`.
+- [ ] **M5**: Switch distribution to standalone 4-platform Rust binaries and remove `src/sesskit/`, `pyproject.toml`, and `crates/sesskit-python`.
+
+Key format/parity rules confirmed against live histories during M2–M3:
+
+- **OpenCode v2 `session_message`**: User rows carry text directly in `data.text`, while assistant rows carry structured blocks in `data.content`; reading only `parts`/`content` silently drops v2 user messages.
+- **Codex `show` error filtering**: `event_msg.task_complete` `payload.error` is excluded from default `show` output and surfaced only with `--include-errors` (matching Python's adapter layer); `turn_aborted`/`error` events stay out of plain conversation output.
+- **Antigravity status**: A `PLANNER_RESPONSE` row containing non-empty `tool_calls` indicates an active tool turn (`pending`), not a final reply (`done`).
+- **Kimi Code v1.5**: Sessions live under `~/.kimi-code/sessions/<workspace_id>/<session_id>/agents/main/wire.jsonl` with metadata in `<session_dir>/state.json` and flat event types (`turn.prompt`, `context.append_message`, `turn.ended`), alongside legacy `~/.kimi/sessions/.../wire.jsonl`.
+
+Known remaining gaps in `sesskit-core` to close before M5 cutover: L2 session cache, live process liveness detection (`live`/`pid`), rich non-text transcript events for OpenCode/Cursor/Kimi, and full `describe <command>` per-argument schemas.
 
