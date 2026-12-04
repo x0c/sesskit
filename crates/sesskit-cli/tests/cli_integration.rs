@@ -1,0 +1,304 @@
+//! End-to-end integration tests for the standalone Rust `sesskit` CLI (all 14 commands).
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_sesskit")
+}
+
+fn run_cli(args: &[&str]) -> Output {
+    Command::new(bin())
+        .args(args)
+        .output()
+        .expect("failed to execute sesskit binary")
+}
+
+fn make_temp_home(tag: &str) -> PathBuf {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("sesskit-rs-test-{tag}-{}-{nonce}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn write_jsonl(path: &Path, rows: &[Value]) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let mut body = String::new();
+    for r in rows {
+        body.push_str(&serde_json::to_string(r).unwrap());
+        body.push('\n');
+    }
+    fs::write(path, body).unwrap();
+}
+
+#[test]
+fn version_and_describe_contracts() {
+    let vflag = run_cli(&["--version"]);
+    assert_eq!(vflag.status.code(), Some(0));
+    let vtext = String::from_utf8_lossy(&vflag.stdout);
+    assert!(vtext.trim().starts_with("sesskit "));
+
+    let vcmd = run_cli(&["version", "--compact"]);
+    assert_eq!(vcmd.status.code(), Some(0));
+    let vjson: Value = serde_json::from_slice(&vcmd.stdout).unwrap();
+    assert_eq!(vjson["ok"], true);
+    assert_eq!(vjson["data"]["name"], "sesskit");
+    assert_eq!(vjson["meta"]["version"], 1);
+
+    let dcmd = run_cli(&["describe"]);
+    assert_eq!(dcmd.status.code(), Some(0));
+    let djson: Value = serde_json::from_slice(&dcmd.stdout).unwrap();
+    assert_eq!(djson["ok"], true);
+    assert_eq!(djson["data"]["commands"].as_array().unwrap().len(), 14);
+    assert_eq!(djson["data"]["runtimes"].as_array().unwrap().len(), 7);
+
+    let dunknown = run_cli(&["describe", "does-not-exist"]);
+    assert_eq!(dunknown.status.code(), Some(3));
+    let ujson: Value = serde_json::from_slice(&dunknown.stdout).unwrap();
+    assert_eq!(ujson["ok"], false);
+    assert_eq!(ujson["error"]["code"], "not_found");
+}
+
+#[test]
+fn stats_usage_errors_and_empty_home() {
+    for bad in [
+        &["stats", "--by", "bogus"][..],
+        &["stats", "--detail", "records"][..],
+        &["stats", "--limit", "5"][..],
+        &["stats", "--cursor", "abc"][..],
+        &["stats", "--top", "-1"][..],
+        &["stats", "--since", "2026-11-10", "--until", "2026-11-01"][..],
+    ] {
+        let out = run_cli(bad);
+        assert_eq!(out.status.code(), Some(2), "expected exit 2 for {bad:?}");
+        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["error"]["code"], "usage_error");
+    }
+
+    let home = make_temp_home("stats-empty");
+    let home_s = home.to_string_lossy().to_string();
+    let out = run_cli(&["stats", "--since", "7d", "--home", &home_s, "--compact"]);
+    assert_eq!(out.status.code(), Some(0));
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["data"]["schema"], "sesskit.stats/v1");
+    assert_eq!(body["data"]["totals"]["session_count"], 0);
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn full_14_command_isolated_lifecycle() {
+    let home = make_temp_home("full-lifecycle");
+    let proj = home.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let missing_proj = home.join("deleted_proj");
+    let home_s = home.to_string_lossy().to_string();
+    let proj_s = proj.to_string_lossy().to_string();
+    let missing_s = missing_proj.to_string_lossy().to_string();
+
+    // Pi rich session (skills, thinking, tool_call, tool_result, usage)
+    let pi_file = home.join(".pi/agent/sessions/proj/2026-12-04_pi-rich.jsonl");
+    write_jsonl(
+        &pi_file,
+        &[
+            json!({"type":"session","id":"pi-rich-77777777","cwd":proj_s,"timestamp":"2026-12-04T02:00:00Z"}),
+            json!({"type":"session_info","name":"Pi Alpha Title"}),
+            json!({
+                "type":"message","id":"m1","parentId":null,"timestamp":"2026-12-04T02:00:01Z",
+                "message":{"role":"user","content":[{"type":"text","text":"<skill name=\"doc-update\" location=\"/skills/doc-update/SKILL.md\">body</skill>\nPlease update docs"}]}
+            }),
+            json!({
+                "type":"message","id":"m2","parentId":"m1","timestamp":"2026-12-04T02:00:02Z",
+                "message":{
+                    "role":"assistant","stopReason":"toolUse","model":"claude-sonnet-4",
+                    "usage":{"input":1000,"output":500,"totalTokens":1500},
+                    "content":[
+                        {"type":"thinking","thinking":"checking skill docs"},
+                        {"type":"toolCall","id":"call_1","name":"read_file","arguments":{"path":"/skills/auto-helper/SKILL.md"}}
+                    ]
+                }
+            }),
+            json!({
+                "type":"message","id":"m3","parentId":"m2","timestamp":"2026-12-04T02:00:03Z",
+                "message":{"role":"toolResult","toolCallId":"call_1","isError":false,"content":"skill instructions"}
+            }),
+            json!({
+                "type":"message","id":"m4","parentId":"m3","timestamp":"2026-12-04T02:00:04Z",
+                "message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"deep-needle-token reply"}]}
+            }),
+        ],
+    );
+
+    // Claude session with missing cwd
+    write_jsonl(
+        &home.join(".claude/projects/slug/claude-missing-3333.jsonl"),
+        &[
+            json!({"type":"user","sessionId":"claude-missing-3333","cwd":missing_s,"timestamp":"2026-12-04T01:02:00Z","message":{"role":"user","content":"archived claude"}}),
+            json!({"type":"assistant","sessionId":"claude-missing-3333","cwd":missing_s,"timestamp":"2026-12-04T01:02:05Z","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"archived reply"}]}}),
+        ],
+    );
+
+    // Codex session with task_complete error
+    write_jsonl(
+        &home.join(".codex/sessions/2026/12/04/rollout-2026-12-04T01-03-00-codex-err-4444.jsonl"),
+        &[
+            json!({"type":"session_meta","timestamp":"2026-12-04T01:03:00Z","payload":{"id":"codex-err-4444","cwd":proj_s}}),
+            json!({"type":"event_msg","timestamp":"2026-12-04T01:03:01Z","payload":{"type":"user_message","message":"run codex"}}),
+            json!({"type":"event_msg","timestamp":"2026-12-04T01:03:02Z","payload":{"type":"task_complete","error":{"message":"rate limit reached"}}}),
+        ],
+    );
+
+    // Kimi v1.5 session with performance durationMs
+    let kimi_dir = home.join(".kimi-code/sessions/wd_proj/session_kimi_perf");
+    fs::create_dir_all(&kimi_dir).unwrap();
+    fs::write(
+        kimi_dir.join("state.json"),
+        serde_json::to_string(&json!({"id":"session_kimi_perf","cwd":proj_s,"lastTurnReason":"completed"})).unwrap(),
+    )
+    .unwrap();
+    write_jsonl(
+        &kimi_dir.join("agents/main/wire.jsonl"),
+        &[
+            json!({"type":"turn.prompt","input":"measure perf","time":1796360000000i64}),
+            json!({"type":"context.append_message","message":{"role":"assistant","content":"measured"},"time":1796360002450i64}),
+            json!({"type":"turn.ended","turnId":"t1","reason":"completed","durationMs":2450,"time":1796360002450i64}),
+        ],
+    );
+
+    // 1. list (default drops missing-cwd Claude, keeps Pi + Codex + Kimi)
+    let out = run_cli(&["list", "--home", &home_s, "--compact"]);
+    assert_eq!(out.status.code(), Some(0));
+    let listed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ids: BTreeSet<&str> = listed["data"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        BTreeSet::from(["pi-rich-77777777", "codex-err-4444", "session_kimi_perf"])
+    );
+
+    // 2. list --include-missing-cwd includes Claude
+    let out = run_cli(&["list", "--home", &home_s, "--include-missing-cwd", "--compact"]);
+    assert_eq!(out.status.code(), Some(0));
+    let listed_all: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(listed_all["data"]["count"], 4);
+
+    // 3. search --deep
+    let out = run_cli(&["search", "deep-needle-token", "--deep", "--home", &home_s, "--compact"]);
+    assert_eq!(out.status.code(), Some(0));
+    let found: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(found["data"]["count"], 1);
+    assert_eq!(found["data"]["sessions"][0]["id"], "pi-rich-77777777");
+
+    // 4. show --include-errors + --out + history overwrite refusal
+    let show_no = run_cli(&["show", "codex:codex-err-4444", "--full", "--home", &home_s]);
+    let show_err = run_cli(&["show", "codex:codex-err-4444", "--full", "--include-errors", "--home", &home_s]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&show_no.stdout).unwrap()["data"]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&show_err.stdout).unwrap()["data"]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let clobber = run_cli(&[
+        "show",
+        "pi:pi-rich-77777777",
+        "--out",
+        &pi_file.to_string_lossy(),
+        "--home",
+        &home_s,
+    ]);
+    assert_eq!(clobber.status.code(), Some(2));
+
+    // 5. export --out
+    let exp_file = home.join("export.json");
+    let exp = run_cli(&[
+        "export",
+        "--runtime",
+        "pi",
+        "--out",
+        &exp_file.to_string_lossy(),
+        "--home",
+        &home_s,
+        "--compact",
+    ]);
+    assert_eq!(exp.status.code(), Some(0));
+    assert!(exp_file.is_file());
+
+    // 6. share
+    let sh = run_cli(&["share", "pi:pi-rich-77777777", "--home", &home_s, "--compact"]);
+    assert_eq!(sh.status.code(), Some(0));
+    let sh_json: Value = serde_json::from_slice(&sh.stdout).unwrap();
+    assert_eq!(sh_json["data"]["schema"], "sesskit.transcript/v1");
+    assert_eq!(sh_json["data"]["event_count"], 5);
+
+    // 7. skills
+    let sk = run_cli(&["skills", "pi:pi-rich-77777777", "--home", &home_s, "--compact"]);
+    assert_eq!(sk.status.code(), Some(0));
+    let sk_json: Value = serde_json::from_slice(&sk.stdout).unwrap();
+    assert_eq!(sk_json["data"]["schema"], "sesskit.skills/v1");
+    assert_eq!(sk_json["data"]["invocations"].as_array().unwrap().len(), 2);
+
+    // 8. verify
+    let vf = run_cli(&["verify", "--sample", "10", "--home", &home_s, "--compact"]);
+    assert_eq!(vf.status.code(), Some(0));
+    let vf_json: Value = serde_json::from_slice(&vf.stdout).unwrap();
+    assert_eq!(vf_json["data"]["passed"], true);
+    assert_eq!(vf_json["data"]["totals"]["loaded"], 3);
+
+    // 9. usage
+    let us = run_cli(&["usage", "pi:pi-rich-77777777", "--detail", "records", "--limit", "1", "--home", &home_s, "--compact"]);
+    assert_eq!(us.status.code(), Some(0));
+    let us_json: Value = serde_json::from_slice(&us.stdout).unwrap();
+    assert_eq!(us_json["data"]["schema"], "sesskit.usage/v1");
+    assert_eq!(us_json["data"]["summary"]["metrics"]["total_tokens"]["known_total"], 1500);
+
+    // 10. performance
+    let pf = run_cli(&["performance", "kimi:session_kimi_perf", "--detail", "records", "--home", &home_s, "--compact"]);
+    assert_eq!(pf.status.code(), Some(0));
+    let pf_json: Value = serde_json::from_slice(&pf.stdout).unwrap();
+    assert_eq!(pf_json["data"]["schema"], "sesskit.performance/v1");
+    assert_eq!(pf_json["data"]["detail"]["items"][0]["duration_ms"], 2450.0);
+
+    // 11. stream --once & --cursor resume
+    let st = run_cli(&["stream", "pi:pi-rich-77777777", "--once", "--home", &home_s]);
+    assert_eq!(st.status.code(), Some(0));
+    let st_lines: Vec<Value> = String::from_utf8_lossy(&st.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(st_lines.len(), 8); // state + 5 upserts + checkpoint + end
+    let cursor = st_lines[6]["cursor"].as_str().unwrap().to_string();
+    let st2 = run_cli(&["stream", "pi:pi-rich-77777777", "--once", "--cursor", &cursor, "--home", &home_s]);
+    assert_eq!(st2.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&st2.stdout).lines().count(), 3); // state + checkpoint + end
+
+    // 12. upgrade --dry-run --offline
+    let up = run_cli(&["upgrade", "--dry-run", "--offline", "--compact"]);
+    assert_eq!(up.status.code(), Some(0));
+    let up_json: Value = serde_json::from_slice(&up.stdout).unwrap();
+    assert_eq!(up_json["data"]["install_kind"], "native_binary");
+    assert_eq!(up_json["data"]["dry_run"], true);
+
+    let _ = fs::remove_dir_all(&home);
+}
