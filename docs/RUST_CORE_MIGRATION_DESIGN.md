@@ -340,5 +340,65 @@ Key format/parity rules confirmed against live histories during M2–M3:
 - **Antigravity status**: A `PLANNER_RESPONSE` row containing non-empty `tool_calls` indicates an active tool turn (`pending`), not a final reply (`done`).
 - **Kimi Code v1.5**: Sessions live under `~/.kimi-code/sessions/<workspace_id>/<session_id>/agents/main/wire.jsonl` with metadata in `<session_dir>/state.json` and flat event types (`turn.prompt`, `context.append_message`, `turn.ended`), alongside legacy `~/.kimi/sessions/.../wire.jsonl`.
 
-Known remaining gaps in `sesskit-core` to close before M5 cutover: L2 session cache, live process liveness detection (`live`/`pid`), rich non-text transcript events for OpenCode/Cursor/Kimi, and full `describe <command>` per-argument schemas.
+### M5 acceptance review (2026-12-04)
+
+Source retirement and a local native install are complete. Production cutover
+is gated on compatibility and distribution. The review compared source
+`2cdd786` with the digest-verified public `v0.3.19` native-accelerated Python
+wheel. Both report `0.3.19`; the corresponding GitHub release contains wheels
+and a source archive, not standalone executables. The [four-platform workflow
+for `2cdd786`](https://github.com/x0c/sesskit/actions/runs/47294653282) failed
+at Clippy on every runner. The aarch64 macOS release build and 40 workspace
+tests passed locally; strict Clippy and `cargo fmt --all --check` failed.
+
+Cutover blockers and regression cases:
+
+- **Protect history independently of selection.** In an isolated home, `export`
+  with a time filter that excludes a native history still overwrites that file
+  when it is `--out`. `show` can similarly overwrite another session's history.
+  Both behaviors predate the rewrite. Check output against runtime-owned
+  histories before writing, regardless of runtime, filters, limits, or aliases.
+- **Restore abnormal and rich event evidence.** A Codex `task_complete` with a
+  quota error is correctly aborted with the proper list excerpt, but `share`
+  drops its error-only assistant event. On one completed OpenCode session in a
+  read-only SQLite backup, `share` dropped from 565 to 56 events; the 56 plain
+  messages were still present. A stable Cursor sample dropped from 316 to 17
+  events. A zero-sample Claude run of `verify` reports a pass; the implementation
+  checks sequence numbering but does not compare semantic content or incremental
+  readers. Restore the [conformance gate](CONTRACT.md#conformance-verifier-contract)
+  before using its output as compatibility evidence. All Rust parsers set
+  `live: false` and `pid: null`, leaving `list --live` empty; four Pi sessions
+  in the paired listing had liveness and PIDs in the prior version.
+- **Restore usage and stream semantics.** A Pi fixture with 1,500 tokens returns
+  that same amount for a nonexistent `--message-id`; `--detail records` emits
+  per-model totals instead of usage records. A stream with a 16 KiB budget
+  writes about 33 KiB and reports completion. Resuming after rewriting history
+  at the same event position emits no reset because generation and cursor carry
+  no source identity. Use the existing schemas and the published wheel as
+  independent contract checks, including native-feed input and error cases.
+
+Performance baseline on an 8-core Apple Silicon Mac (warm filesystem, fresh
+process per command, alternating binaries): `--version` took 127 ms with Python
+and 16 ms with Rust; live `list --limit 100` took 5.32 s and 8.02 s respectively
+with both reporting 501 rows, but different normalized output. Peak RSS was
+337 MiB and 589 MiB. These are user-path costs, not a same-output language
+benchmark. Rust `show` of the same Codex reference rose from 90 ms / 194 MiB at
+`--limit 1` to 1.68 s / 619 MiB at `--limit 200` with the same message count.
+Resolve qualified exact IDs before scanning and preserve ambiguity rules for
+prefixes. CPU sampling attributes about half of all-list cycle weight to the
+Codex scan, about 71% of the OpenCode-only sample to JSON deserialization, and
+about 37% of the Pi-only sample to loop counting after entries were already
+parsed. Reuse the compact OpenCode listing and JSONL projection code in
+`sesskit-stats`, skip large tool payloads with [Serde's discarded-data
+pattern](https://serde.rs/ignored-any.html), and derive loop counts in the same
+pass where rules allow. Reduce candidate and decoded-byte work before tuning
+parallelism; lowering Rayon to two threads reduced memory but increased latency
+on the same Rust listing workload. In a fixed Codex fixture (40 files, 2 MiB of
+tool output each), the same ten projected IDs, statuses, and excerpts took
+137–142 ms with Python and 24–26 ms with Rust. An idle two-second stream over
+one session at a 100 ms poll interval took 0.17 s CPU in Python and 0.28 s
+in Rust; Rust reloads the full snapshot after the initial poll. Restore a
+cheap unchanged-source check and append-only reads with reset on replacement.
+Keep paired frozen-input and real-history measurements separate; neither the
+small fixture's speed nor matching counts certify full compatibility.
 
