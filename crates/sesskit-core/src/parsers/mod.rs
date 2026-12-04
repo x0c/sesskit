@@ -1,6 +1,7 @@
 //! Runtime session scanners and conversation loaders.
 
 pub mod antigravity;
+pub(crate) mod antigravity_errors;
 pub mod claude;
 pub mod codex;
 pub mod cursor;
@@ -24,6 +25,9 @@ pub struct ScanOptions {
 pub trait RuntimeParser: Send + Sync {
     fn id(&self) -> &'static str;
     fn scan_sessions(&self, opts: &ScanOptions) -> Result<Vec<SessionInfo>, String>;
+    fn find_exact(&self, _id: &str, _opts: &ScanOptions) -> Option<SessionInfo> {
+        None
+    }
     fn load_conversation(
         &self,
         session: &SessionInfo,
@@ -107,10 +111,9 @@ pub(crate) fn parse_json_timestamp(val: Option<&serde_json::Value>) -> Option<f6
         return Some(if n > 1e12 { n / 1000.0 } else { n });
     }
     if let Some(s) = v.as_str() {
-        if let Ok(dt) = time::OffsetDateTime::parse(
-            s.trim(),
-            &time::format_description::well_known::Rfc3339,
-        ) {
+        if let Ok(dt) =
+            time::OffsetDateTime::parse(s.trim(), &time::format_description::well_known::Rfc3339)
+        {
             return Some(dt.unix_timestamp_nanos() as f64 / 1e9);
         }
     }

@@ -340,6 +340,35 @@ Key format/parity rules confirmed against live histories during M2–M3:
 - **Antigravity status**: A `PLANNER_RESPONSE` row containing non-empty `tool_calls` indicates an active tool turn (`pending`), not a final reply (`done`).
 - **Kimi Code v1.5**: Sessions live under `~/.kimi-code/sessions/<workspace_id>/<session_id>/agents/main/wire.jsonl` with metadata in `<session_dir>/state.json` and flat event types (`turn.prompt`, `context.append_message`, `turn.ended`), alongside legacy `~/.kimi/sessions/.../wire.jsonl`.
 
+### Cutover repair and acceptance
+
+The native CLI must protect runtime history independently of output selection,
+retain terminal and tool evidence, account for the selected native usage records,
+respect the complete JSONL byte budget, and reset a cursor when its source is
+replaced. Empty runtime samples are unverified. Explicit IDs may use a direct
+lookup if it preserves missing-cwd and ambiguity behavior; unqualified and
+prefix references retain bounded discovery. Listing projections may skip tool
+output, but complete transcript and usage readers must retain their evidence.
+Test once against deterministic cases and again against the previously released
+reader on stable real histories before treating source cutover as release-ready.
+
+The `0.3.20` source build repairs the two confirmed history-overwrite routes,
+Codex error-only events, OpenCode/Cursor tool pairs, Antigravity companion
+errors, selected usage accounting, bounded history stream writes, and cursor
+reset on source replacement. It restores evidence-based liveness for matching
+open histories on macOS/Linux and for Pi process-start claims. Codex exact IDs
+avoid wide discovery; Codex/Claude history follow remembers a byte boundary
+and reads a validated suffix, and the other families skip unchanged snapshots.
+The native verifier marks absent samples unverified and compares ordered plain
+text against events with a stability check. It does not yet replace the prior
+full typed-activity/reader parity gate.
+
+The source build remains distinct from the published Python wheel. Native
+host-feed ingestion, complete typed activity and paging parity, and usage
+provider/subdivision metadata require further ports. Keep those consumers on
+the last published compatible interface while comparing the native output;
+passing format, lint, and Rust smoke tests is not a substitute for that check.
+
 ### M5 acceptance review (2026-12-04)
 
 Source retirement and a local native install are complete. Production cutover

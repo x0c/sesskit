@@ -10,8 +10,14 @@ use crate::usage::{int_of, str_of, Counter, Normalized, Observation, Scope};
 
 const TEAM_LEAD_PREFIX: &str = "<teammate-message teammate_id=\"team-lead\"";
 /// Local-command wrappers that are not a human prompt (`_SKIP_PREFIXES`).
-const SKIP_PREFIXES: [&str; 6] =
-    ["<local-command", "<command-name>", "<command-message>", "<bash-input>", "<bash-stdout>", "<bash-stderr>"];
+const SKIP_PREFIXES: [&str; 6] = [
+    "<local-command",
+    "<command-name>",
+    "<command-message>",
+    "<bash-input>",
+    "<bash-stdout>",
+    "<bash-stderr>",
+];
 
 fn extract_tag<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
     let start = text.find(open)? + open.len();
@@ -25,8 +31,12 @@ fn is_matched_skill_command(text: &str) -> bool {
     if !(text.starts_with("<command-name>") || text.starts_with("<command-message>")) {
         return false;
     }
-    let Some(name) = extract_tag(text, "<command-name>", "</command-name>") else { return false };
-    let Some(msg) = extract_tag(text, "<command-message>", "</command-message>") else { return false };
+    let Some(name) = extract_tag(text, "<command-name>", "</command-name>") else {
+        return false;
+    };
+    let Some(msg) = extract_tag(text, "<command-message>", "</command-message>") else {
+        return false;
+    };
     let clean_name = name.trim_start_matches('/').trim();
     let clean_msg = msg.trim_start_matches('/').trim();
     if clean_name.is_empty() || clean_msg.is_empty() {
@@ -43,7 +53,9 @@ fn has_command_wrapper_args(text: &str) -> bool {
     if !(text.starts_with("<command-name>") || text.starts_with("<command-message>")) {
         return false;
     }
-    let Some(name) = extract_tag(text, "<command-name>", "</command-name>") else { return false };
+    let Some(name) = extract_tag(text, "<command-name>", "</command-name>") else {
+        return false;
+    };
     if !name.starts_with('/') || name.len() <= 1 || name.chars().any(char::is_whitespace) {
         return false;
     }
@@ -132,7 +144,9 @@ fn observe(entry: &Value, out: &mut Vec<Observation>) {
     if entry.get("type").and_then(Value::as_str) == Some("cost-state") {
         return; // session rollup: never part of known_total
     }
-    let Some(message) = entry.get("message").filter(|m| m.is_object()) else { return };
+    let Some(message) = entry.get("message").filter(|m| m.is_object()) else {
+        return;
+    };
     let usage = message.get("usage").filter(|u| u.is_object());
     let model = message.get("model").and_then(Value::as_str);
     if usage.is_none() && model.is_none() {
@@ -149,12 +163,16 @@ fn observe(entry: &Value, out: &mut Vec<Observation>) {
         .and_then(|d| int_of(d.get("thinking_tokens")));
     let has_subdivisions = usage.is_some_and(|u| {
         u.get("cache_creation").is_some_and(|c| {
-            int_of(c.get("ephemeral_1h_input_tokens")).is_some() || int_of(c.get("ephemeral_5m_input_tokens")).is_some()
+            int_of(c.get("ephemeral_1h_input_tokens")).is_some()
+                || int_of(c.get("ephemeral_5m_input_tokens")).is_some()
         }) || u.get("server_tool_use").is_some_and(|s| {
-            int_of(s.get("web_search_requests")).is_some() || int_of(s.get("web_fetch_requests")).is_some()
+            int_of(s.get("web_search_requests")).is_some()
+                || int_of(s.get("web_fetch_requests")).is_some()
         })
     });
-    if [input, output, cache_read, cache_write, reasoning].iter().all(Option::is_none)
+    if [input, output, cache_read, cache_write, reasoning]
+        .iter()
+        .all(Option::is_none)
         && !has_subdivisions
         && model.is_none()
     {
@@ -170,14 +188,37 @@ fn observe(entry: &Value, out: &mut Vec<Observation>) {
         message_id: id.clone(),
         scope_id: id,
         counter_name: None,
-        model: model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty()),
+        model: model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty()),
         context_model: None,
-        normalized: Normalized::inclusive(input, cache_read, cache_write, output, reasoning, None, None),
+        normalized: Normalized::inclusive(
+            input,
+            cache_read,
+            cache_write,
+            output,
+            reasoning,
+            None,
+            None,
+        ),
         ts: entry_time(entry),
     });
 }
 
 pub fn read(path: &Path, window: &Window) -> Option<SessionStats> {
+    read_builder(path, window, true).map(|builder| builder.finish(window))
+}
+
+pub fn read_observations(path: &Path) -> Option<Vec<Observation>> {
+    let window = Window {
+        start: 0.0,
+        end: f64::MAX,
+        full: true,
+    };
+    read_builder(path, &window, false).map(|builder| builder.observations)
+}
+
+fn read_builder(path: &Path, window: &Window, count_loops: bool) -> Option<Builder> {
     let own_id = path.file_stem()?.to_str()?.to_string();
     let bytes = std::fs::read(path).ok()?;
     let mut b = Builder::new(Runtime::Claude, own_id.clone());
@@ -187,25 +228,48 @@ pub fn read(path: &Path, window: &Window) -> Option<SessionStats> {
     for line in jsonl::lines(&bytes, 0).take(HEAD_LINES) {
         if let Some(v) = jsonl::parse(line) {
             if b.cwd.is_none() {
-                b.cwd = v.get("cwd").and_then(Value::as_str).filter(|c| !c.is_empty()).map(str::to_string);
+                b.cwd = v
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .filter(|c| !c.is_empty())
+                    .map(str::to_string);
             }
             has_prompt |= is_user_prompt(&v);
             head.push(v);
         }
     }
-    b.excluded = if is_internal(&head, &own_id) { Some("internal_agent") } else { cwd_exclusion(b.cwd.as_deref()) };
+    b.excluded = if is_internal(&head, &own_id) {
+        Some("internal_agent")
+    } else {
+        cwd_exclusion(b.cwd.as_deref())
+    };
     drop(head);
 
-    let from = if window.full { 0 } else { jsonl::window_offset(&bytes, window.start) };
+    let from = if window.full {
+        0
+    } else {
+        jsonl::window_offset(&bytes, window.start)
+    };
     b.examined = (bytes.len() - from) as u64;
     for line in jsonl::lines(&bytes, from) {
         // Top-level fields only; full JSON decoding just for usage and prompt rows.
         let [ty, ts, meta, side, msg, snap, cwd] = jsonl::top_level(
             line,
-            [b"type", b"timestamp", b"isMeta", b"isSidechain", b"message", b"snapshot", b"cwd"],
+            [
+                b"type",
+                b"timestamp",
+                b"isMeta",
+                b"isSidechain",
+                b"message",
+                b"snapshot",
+                b"cwd",
+            ],
         );
         if b.cwd.is_none() {
-            b.cwd = cwd.and_then(Raw::str).filter(|c| !c.is_empty()).map(str::to_string);
+            b.cwd = cwd
+                .and_then(Raw::str)
+                .filter(|c| !c.is_empty())
+                .map(str::to_string);
         }
         let kind = ty.and_then(Raw::str);
         let msg_obj = match msg {
@@ -226,7 +290,9 @@ pub fn read(path: &Path, window: &Window) -> Option<SessionStats> {
             }
         }
         let needs_usage = kind == Some("cost-state")
-            || msg_obj.is_some_and(|m| jsonl::contains(m, b"\"usage\"") || jsonl::contains(m, b"\"model\""));
+            || msg_obj.is_some_and(|m| {
+                jsonl::contains(m, b"\"usage\"") || jsonl::contains(m, b"\"model\"")
+            });
         let needs_prompt = !has_prompt && kind == Some("user");
         if needs_usage || needs_prompt {
             if let Some(entry) = jsonl::parse(line) {
@@ -250,10 +316,10 @@ pub fn read(path: &Path, window: &Window) -> Option<SessionStats> {
     if b.excluded.is_none() && !has_prompt {
         b.excluded = Some("empty_history");
     }
-    if window.full {
+    if window.full && count_loops {
         b.loop_count = crate::loops::claude_from_bytes(&bytes).ok().flatten();
     }
-    Some(b.finish(window))
+    Some(b)
 }
 
 #[cfg(test)]

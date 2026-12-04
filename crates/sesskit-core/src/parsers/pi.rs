@@ -19,7 +19,7 @@ use crate::timeutil::format_message_time;
 
 pub struct PiParser;
 
-fn sessions_root(home: &Path) -> PathBuf {
+pub(crate) fn sessions_root(home: &Path) -> PathBuf {
     env_dir("PI_CODING_AGENT_SESSION_DIR").unwrap_or_else(|| {
         env_dir("PI_CODING_AGENT_DIR")
             .unwrap_or_else(|| home.join(".pi").join("agent"))
@@ -27,7 +27,7 @@ fn sessions_root(home: &Path) -> PathBuf {
     })
 }
 
-fn extract_content_text(content: Option<&Value>) -> String {
+pub(crate) fn extract_content_text(content: Option<&Value>) -> String {
     let Some(val) = content else {
         return String::new();
     };
@@ -59,7 +59,7 @@ fn extract_content_text(content: Option<&Value>) -> String {
 }
 
 /// Strip Pi `<skill ...>...</skill>` injected preamble blocks from user text.
-fn strip_skill_blocks(text: &str) -> String {
+pub(crate) fn strip_skill_blocks(text: &str) -> String {
     let mut rest = text.trim();
     while rest.starts_with("<skill") {
         let Some(end_idx) = rest.find("</skill>") else {
@@ -86,14 +86,17 @@ fn parse_entries(bytes: &[u8]) -> Vec<Value> {
 }
 
 /// Follow `parentId` from the last id-bearing entry to the root; fall back to flat order for v1 files.
-fn active_messages<'a>(entries: &'a [Value]) -> Vec<&'a Value> {
+pub(crate) fn active_messages<'a>(entries: &'a [Value]) -> Vec<&'a Value> {
     let mut by_id: HashMap<&'a str, &'a Value> = HashMap::new();
     let mut last_id: Option<&'a str> = None;
     let mut all_msgs_have_id = true;
 
     for item in entries {
         let kind = item.get("type").and_then(Value::as_str);
-        let id = item.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
         if let Some(id_str) = id {
             by_id.insert(id_str, item);
             last_id = Some(id_str);
@@ -141,7 +144,16 @@ fn parse_session_file(
     opts: &ScanOptions,
 ) -> Option<SessionInfo> {
     let bytes = std::fs::read(path).ok()?;
-    let entries = parse_entries(&bytes);
+    let entries: Vec<Value> = jsonl::lines(&bytes, 0)
+        .filter_map(|line| {
+            let tool_result = line.len() >= 4096
+                && matches!(jsonl::top_level(line, [b"message"])[0], Some(jsonl::Raw::Obj(m))
+                    if jsonl::top_level(m, [b"role"])[0].and_then(jsonl::Raw::str) == Some("toolResult"));
+            let profile = if tool_result { "pi_tool_result" } else { "pi_list" };
+            sesskit_stats::projection::listing_value(line, profile)
+        })
+        .filter(Value::is_object)
+        .collect();
     let header = entries.first()?;
     if header.get("type").and_then(Value::as_str) != Some("session") {
         return None;
@@ -271,7 +283,31 @@ fn parse_session_file(
         .chars()
         .take(60)
         .collect();
-    let loop_count = sesskit_stats::loops::pi_from_bytes(&bytes).ok().flatten();
+    let loop_count = Some(
+        branch
+            .iter()
+            .filter(|entry| {
+                let msg = &entry["message"];
+                if msg["role"].as_str() != Some("assistant") {
+                    return false;
+                }
+                let nonempty = |value: &Value| value.as_str().is_some_and(|s| !s.trim().is_empty());
+                let content = &msg["content"];
+                nonempty(content)
+                    || content.as_array().is_some_and(|parts| {
+                        parts
+                            .iter()
+                            .any(|part| match part["type"].as_str().map(str::trim) {
+                                None | Some("") => false,
+                                Some("text" | "thinking") => {
+                                    nonempty(&part["text"]) || nonempty(&part["thinking"])
+                                }
+                                Some(_) => true,
+                            })
+                    })
+            })
+            .count() as u64,
+    );
 
     Some(SessionInfo {
         source: "pi".to_string(),
@@ -322,6 +358,28 @@ impl RuntimeParser for PiParser {
         sessions.sort_by(|a, b| b.mtime.total_cmp(&a.mtime));
         sessions.truncate(opts.limit);
         Ok(sessions)
+    }
+
+    fn find_exact(&self, id: &str, opts: &ScanOptions) -> Option<SessionInfo> {
+        if !(id.len() == 8 || id.len() == 36)
+            || !id.bytes().all(|c| c == b'-' || c.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        let suffix = format!("_{id}");
+        let mut files = Vec::new();
+        collect_jsonl_files(&sessions_root(&opts.home), 2, &mut files);
+        let mut exact = files
+            .into_iter()
+            .filter(|(path, _, _)| {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|name| name.ends_with(&suffix))
+            })
+            .filter_map(|(path, mtime, size)| parse_session_file(&path, mtime, size, opts))
+            .filter(|session| session.id == id);
+        let first = exact.next()?;
+        exact.next().is_none().then_some(first)
     }
 
     fn load_conversation(

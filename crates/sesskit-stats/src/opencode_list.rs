@@ -33,8 +33,8 @@ impl Sha256 {
     fn new() -> Self {
         Self {
             state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
             ],
             buf: [0u8; 64],
             buf_len: 0,
@@ -345,7 +345,7 @@ pub fn is_valid_assistant_raw(raw: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn is_valid_assistant_loop(data: &Value) -> bool {
+pub fn is_valid_assistant_loop(data: &Value) -> bool {
     let has_content = data
         .get("content")
         .and_then(Value::as_array)
@@ -359,7 +359,7 @@ fn is_valid_assistant_loop(data: &Value) -> bool {
     has_content || has_non_error_finish
 }
 
-fn json_truthy(value: Option<&Value>) -> bool {
+pub fn json_truthy(value: Option<&Value>) -> bool {
     match value {
         None | Some(Value::Null) => false,
         Some(Value::Bool(value)) => *value,
@@ -503,7 +503,12 @@ mod tests {
     #[test]
     fn aggregate_keeps_only_listing_facts() {
         let mut aggregate = SessionAggregate::new();
-        add_row(&mut aggregate, "user", 1, json!({"text": "first", "ignored": "x"}));
+        add_row(
+            &mut aggregate,
+            "user",
+            1,
+            json!({"text": "first", "ignored": "x"}),
+        );
         add_row(
             &mut aggregate,
             "assistant",

@@ -13,9 +13,15 @@ use crate::usage::{int_of, trimmed, Counter, Normalized, Observation, Scope};
 fn uuid_of(path: &Path) -> Option<String> {
     let stem = path.file_stem()?.to_str()?;
     let is_uuid = |u: &str| {
-        u.len() == 36 && u.chars().filter(|c| *c == '-').count() == 4 && u.chars().all(|c| c == '-' || c.is_ascii_hexdigit())
+        u.len() == 36
+            && u.chars().filter(|c| *c == '-').count() == 4
+            && u.chars().all(|c| c == '-' || c.is_ascii_hexdigit())
     };
-    let tail = |s: &str| (s.len() >= 36).then(|| s[s.len() - 36..].to_string()).filter(|u| is_uuid(u));
+    let tail = |s: &str| {
+        (s.len() >= 36)
+            .then(|| s[s.len() - 36..].to_string())
+            .filter(|u| is_uuid(u))
+    };
     if let Some((head, rollout)) = stem.rsplit_once('_') {
         if is_uuid(rollout) {
             if let Some(thread) = tail(head) {
@@ -27,7 +33,9 @@ fn uuid_of(path: &Path) -> Option<String> {
 }
 
 fn turn_id(payload: &Value) -> Option<String> {
-    ["turn_id", "turnId", "turnID"].iter().find_map(|k| trimmed(payload.get(*k)))
+    ["turn_id", "turnId", "turnID"]
+        .iter()
+        .find_map(|k| trimmed(payload.get(*k)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -53,22 +61,34 @@ fn add(
         g("total_tokens"),
     );
     let model = model.and_then(Value::as_str);
-    if [input, output, cache_read, cache_write, reasoning, total].iter().all(Option::is_none) && model.is_none() {
+    if [input, output, cache_read, cache_write, reasoning, total]
+        .iter()
+        .all(Option::is_none)
+        && model.is_none()
+    {
         return;
     }
     let counter_name = counter_name
-        .unwrap_or(if counter == Counter::Cumulative { "turn_token_usage" } else { "usage" })
+        .unwrap_or(if counter == Counter::Cumulative {
+            "turn_token_usage"
+        } else {
+            "usage"
+        })
         .to_string();
     out.push(Observation {
         record: String::new(),
         scope,
         counter,
-        scope_id: thread.or_else(|| response_id.clone()).or_else(|| turn.clone()),
+        scope_id: thread
+            .or_else(|| response_id.clone())
+            .or_else(|| turn.clone()),
         response_id,
         turn_id: turn,
         message_id: None,
         counter_name: Some(counter_name),
-        model: model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty()),
+        model: model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty()),
         context_model: None,
         normalized: Normalized {
             input_total: input,
@@ -87,29 +107,71 @@ fn add(
 
 fn observe(entry: &Value, ts: Option<f64>, out: &mut Vec<Observation>) {
     let kind = entry.get("type").and_then(Value::as_str).unwrap_or("");
-    let Some(payload) = entry.get("payload").filter(|p| p.is_object()) else { return };
+    let Some(payload) = entry.get("payload").filter(|p| p.is_object()) else {
+        return;
+    };
     if kind == "token_usage_record" {
         let turn = turn_id(payload);
         let thread = trimmed(payload.get("thread_id"));
         let response = trimmed(payload.get("response_id"));
         let model = payload.get("model");
         if let Some(block) = payload.get("turn_token_usage").filter(|b| b.is_object()) {
-            add(out, block, model, Scope::Turn, Counter::Cumulative, response.clone(), turn.clone(), None, None, ts);
+            add(
+                out,
+                block,
+                model,
+                Scope::Turn,
+                Counter::Cumulative,
+                response.clone(),
+                turn.clone(),
+                None,
+                None,
+                ts,
+            );
         }
         if let Some(block) = payload.get("usage").filter(|b| b.is_object()) {
-            add(out, block, model, Scope::Call, Counter::Absolute, response.clone(), turn.clone(), None, None, ts);
+            add(
+                out,
+                block,
+                model,
+                Scope::Call,
+                Counter::Absolute,
+                response.clone(),
+                turn.clone(),
+                None,
+                None,
+                ts,
+            );
         }
         if let Some(block) = payload.get("thread_token_usage").filter(|b| b.is_object()) {
-            add(out, block, model, Scope::Session, Counter::Cumulative, None, None, thread, Some("thread_token_usage"), ts);
+            add(
+                out,
+                block,
+                model,
+                Scope::Session,
+                Counter::Cumulative,
+                None,
+                None,
+                thread,
+                Some("thread_token_usage"),
+                ts,
+            );
         }
         return;
     }
     if kind == "event_msg" {
-        let Some(info) = payload.get("info").filter(|i| i.is_object()) else { return };
+        let Some(info) = payload.get("info").filter(|i| i.is_object()) else {
+            return;
+        };
         // Model lookup follows `{**payload, **info}`.
         let model = info.get("model").or_else(|| payload.get("model"));
         let turn = turn_id(payload).or_else(|| turn_id(info));
-        for key in ["last_token_usage", "last_usage", "total_token_usage", "total_usage"] {
+        for key in [
+            "last_token_usage",
+            "last_usage",
+            "total_token_usage",
+            "total_usage",
+        ] {
             if let Some(block) = info.get(key).filter(|b| b.is_object()) {
                 let total = key.starts_with("total");
                 add(
@@ -117,7 +179,11 @@ fn observe(entry: &Value, ts: Option<f64>, out: &mut Vec<Observation>) {
                     block,
                     model,
                     if total { Scope::Turn } else { Scope::Call },
-                    if total { Counter::Cumulative } else { Counter::Absolute },
+                    if total {
+                        Counter::Cumulative
+                    } else {
+                        Counter::Absolute
+                    },
                     None,
                     turn.clone(),
                     None,
@@ -128,7 +194,6 @@ fn observe(entry: &Value, ts: Option<f64>, out: &mut Vec<Observation>) {
         }
     }
 }
-
 
 fn is_skill_context_text(text: &str) -> bool {
     let trimmed = text.trim();
@@ -142,7 +207,9 @@ fn is_skill_context_text(text: &str) -> bool {
 /// `event_msg.user_message`, or a `response_item` user message whose text is not
 /// injected framework context.
 fn is_user_prompt(entry: &Value) -> bool {
-    let Some(payload) = entry.get("payload") else { return false };
+    let Some(payload) = entry.get("payload") else {
+        return false;
+    };
     match entry.get("type").and_then(Value::as_str) {
         Some("event_msg") => {
             payload.get("type").and_then(Value::as_str) == Some("user_message")
@@ -157,10 +224,17 @@ fn is_user_prompt(entry: &Value) -> bool {
             {
                 return false;
             }
-            let Some(items) = payload.get("content").and_then(Value::as_array) else { return false };
+            let Some(items) = payload.get("content").and_then(Value::as_array) else {
+                return false;
+            };
             let text = items
                 .iter()
-                .filter(|i| matches!(i.get("type").and_then(Value::as_str), Some("input_text" | "output_text")))
+                .filter(|i| {
+                    matches!(
+                        i.get("type").and_then(Value::as_str),
+                        Some("input_text" | "output_text")
+                    )
+                })
                 .filter_map(|i| i.get("text").and_then(Value::as_str).map(str::trim))
                 .filter(|t| !t.is_empty())
                 .collect::<Vec<_>>()
@@ -179,7 +253,12 @@ fn is_user_prompt(entry: &Value) -> bool {
 fn context_model(entry: &Value) -> Option<String> {
     let payload = entry.get("payload")?;
     trimmed(payload.get("model")).or_else(|| {
-        trimmed(payload.get("collaboration_mode").and_then(|c| c.get("settings")).and_then(|s| s.get("model")))
+        trimmed(
+            payload
+                .get("collaboration_mode")
+                .and_then(|c| c.get("settings"))
+                .and_then(|s| s.get("model")),
+        )
     })
 }
 
@@ -216,17 +295,38 @@ fn skipped_has_prompt(bytes: &[u8], from: usize) -> bool {
 }
 
 pub fn read(path: &Path, window: &Window) -> Option<SessionStats> {
+    read_builder(path, window, true).map(|builder| builder.finish(window))
+}
+
+pub fn read_observations(path: &Path) -> Option<Vec<Observation>> {
+    let window = Window {
+        start: 0.0,
+        end: f64::MAX,
+        full: true,
+    };
+    read_builder(path, &window, false).map(|builder| builder.observations)
+}
+
+fn read_builder(path: &Path, window: &Window, count_loops: bool) -> Option<Builder> {
     let id = uuid_of(path)?;
     let bytes = std::fs::read(path).ok()?;
     let mut b = Builder::new(Runtime::Codex, id);
     let mut thread_source: Option<String> = None;
     let mut has_prompt = false;
     for line in jsonl::lines(&bytes, 0).take(20) {
-        let Some(entry) = jsonl::parse(line) else { continue };
+        let Some(entry) = jsonl::parse(line) else {
+            continue;
+        };
         if entry.get("type").and_then(Value::as_str) == Some("session_meta") {
             let payload = entry.get("payload");
-            b.cwd = payload.and_then(|p| p.get("cwd")).and_then(Value::as_str).map(str::to_string);
-            thread_source = payload.and_then(|p| p.get("thread_source")).and_then(Value::as_str).map(str::to_string);
+            b.cwd = payload
+                .and_then(|p| p.get("cwd"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            thread_source = payload
+                .and_then(|p| p.get("thread_source"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
             break;
         }
     }
@@ -235,9 +335,17 @@ pub fn read(path: &Path, window: &Window) -> Option<SessionStats> {
     } else {
         cwd_exclusion(b.cwd.as_deref())
     };
-    let from = if window.full { 0 } else { jsonl::window_offset(&bytes, window.start) };
+    let from = if window.full {
+        0
+    } else {
+        jsonl::window_offset(&bytes, window.start)
+    };
     b.examined = (bytes.len() - from) as u64;
-    let mut context = if from > 0 { context_before(&bytes, from) } else { None };
+    let mut context = if from > 0 {
+        context_before(&bytes, from)
+    } else {
+        None
+    };
     for line in jsonl::lines(&bytes, from) {
         let [ty, ts, payload] = jsonl::top_level(line, [b"type", b"timestamp", b"payload"]);
         let kind = ty.and_then(Raw::str);
@@ -260,7 +368,8 @@ pub fn read(path: &Path, window: &Window) -> Option<SessionStats> {
             }
         }
         let needs_usage = kind == Some("token_usage_record")
-            || (kind == Some("event_msg") && matches!(jsonl::top_level(p, [b"info"])[0], Some(Raw::Obj(_))));
+            || (kind == Some("event_msg")
+                && matches!(jsonl::top_level(p, [b"info"])[0], Some(Raw::Obj(_))));
         let needs_prompt = !has_prompt
             && ((kind == Some("event_msg") && ptype == Some("user_message"))
                 || (kind == Some("response_item")
@@ -285,10 +394,10 @@ pub fn read(path: &Path, window: &Window) -> Option<SessionStats> {
     if b.excluded.is_none() && !has_prompt && !skipped_has_prompt(&bytes, from) {
         b.excluded = Some("empty_history");
     }
-    if window.full {
+    if window.full && count_loops {
         b.loop_count = crate::loops::codex_from_bytes(&bytes).ok().flatten();
     }
-    Some(b.finish(window))
+    Some(b)
 }
 
 #[cfg(test)]
@@ -313,13 +422,17 @@ mod tests {
             r#"{"timestamp":"2026-11-08T02:00:00.000Z","type":"turn_context","payload":{"collaboration_mode":{"settings":{"model":"gpt-b"}}}}"#.to_string(),
             usage("2026-11-08T02:00:01.000Z", 300),
         ];
-        let path = dir.join("rollout-2026-11-08T00-00-00-01a1b98f-2a90-74c3-be60-a751f53571bd.jsonl");
+        let path =
+            dir.join("rollout-2026-11-08T00-00-00-01a1b98f-2a90-74c3-be60-a751f53571bd.jsonl");
         std::fs::write(&path, lines.join("\n") + "\n").unwrap();
         path
     }
 
     fn models(s: &SessionStats) -> Vec<(Option<&str>, i64)> {
-        s.window_models.iter().map(|(m, t)| (m.as_deref(), *t)).collect()
+        s.window_models
+            .iter()
+            .map(|(m, t)| (m.as_deref(), *t))
+            .collect()
     }
 
     #[test]
@@ -327,14 +440,39 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sesskit-codex-models-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = rollout(&dir);
-        let full = read(&path, &Window { start: 0.0, end: f64::MAX, full: true }).unwrap();
-        assert_eq!(models(&full), vec![(Some("gpt-a"), 320), (Some("gpt-b"), 310)]);
-        assert_eq!(full.window_models.iter().map(|m| m.1).sum::<i64>(), full.window_tokens);
+        let full = read(
+            &path,
+            &Window {
+                start: 0.0,
+                end: f64::MAX,
+                full: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            models(&full),
+            vec![(Some("gpt-a"), 320), (Some("gpt-b"), 310)]
+        );
+        assert_eq!(
+            full.window_models.iter().map(|m| m.1).sum::<i64>(),
+            full.window_tokens
+        );
         // A window starting after the first turn_context still attributes its
         // first in-window usage to gpt-a (found in the pruned prefix).
         let start = 1_794_097_800.0; // 2026-11-08T00:30:00Z
-        let pruned = read(&path, &Window { start, end: f64::MAX, full: false }).unwrap();
-        assert_eq!(models(&pruned), vec![(Some("gpt-b"), 310), (Some("gpt-a"), 210)]);
+        let pruned = read(
+            &path,
+            &Window {
+                start,
+                end: f64::MAX,
+                full: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            models(&pruned),
+            vec![(Some("gpt-b"), 310), (Some("gpt-a"), 210)]
+        );
         assert_eq!(pruned.window_tokens, 520);
         std::fs::remove_dir_all(&dir).unwrap();
     }

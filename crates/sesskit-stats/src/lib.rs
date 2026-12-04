@@ -37,15 +37,21 @@ fn mtime(path: &Path) -> Option<f64> {
 }
 
 fn jsonl_files(dir: &Path, depth: usize, start: f64, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
-        let Ok(kind) = entry.file_type() else { continue };
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
         if kind.is_dir() {
             if depth > 0 {
                 jsonl_files(&path, depth - 1, start, out);
             }
-        } else if path.extension().is_some_and(|e| e == "jsonl") && mtime(&path).is_some_and(|m| m >= start) {
+        } else if path.extension().is_some_and(|e| e == "jsonl")
+            && mtime(&path).is_some_and(|m| m >= start)
+        {
             out.push(path);
         }
     }
@@ -61,7 +67,9 @@ pub struct Sources {
 }
 
 fn env_dir(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
+    std::env::var_os(name)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 /// History files modified inside the window (directory listing + mtime only).
@@ -69,13 +77,20 @@ fn env_dir(name: &str) -> Option<PathBuf> {
 pub fn discover(home: &Path, window: &Window) -> Sources {
     let mut s = Sources::default();
     // Claude: top-level session files only (subagent transcripts live deeper).
-    let projects = env_dir("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude")).join("projects");
+    let projects = env_dir("CLAUDE_CONFIG_DIR")
+        .unwrap_or_else(|| home.join(".claude"))
+        .join("projects");
     jsonl_files(&projects, 1, window.start, &mut s.claude);
-    s.claude.retain(|p| p.parent().and_then(Path::parent) == Some(projects.as_path()));
-    let codex = env_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex")).join("sessions");
+    s.claude
+        .retain(|p| p.parent().and_then(Path::parent) == Some(projects.as_path()));
+    let codex = env_dir("CODEX_HOME")
+        .unwrap_or_else(|| home.join(".codex"))
+        .join("sessions");
     jsonl_files(&codex, 4, window.start, &mut s.codex);
     let pi = env_dir("PI_CODING_AGENT_SESSION_DIR").unwrap_or_else(|| {
-        env_dir("PI_CODING_AGENT_DIR").unwrap_or_else(|| home.join(".pi").join("agent")).join("sessions")
+        env_dir("PI_CODING_AGENT_DIR")
+            .unwrap_or_else(|| home.join(".pi").join("agent"))
+            .join("sessions")
     });
     jsonl_files(&pi, 2, window.start, &mut s.pi);
     s.opencode = opencode::db_paths(home);
@@ -92,7 +107,12 @@ pub fn collect(home: &Path, window: &Window) -> Vec<SessionStats> {
         .map(|p| (Runtime::Claude, p))
         .chain(sources.codex.into_iter().map(|p| (Runtime::Codex, p)))
         .chain(sources.pi.into_iter().map(|p| (Runtime::Pi, p)))
-        .chain(sources.antigravity.into_iter().map(|p| (Runtime::Antigravity, p)))
+        .chain(
+            sources
+                .antigravity
+                .into_iter()
+                .map(|p| (Runtime::Antigravity, p)),
+        )
         .collect();
     let (mut files, dbs): (Vec<SessionStats>, Vec<SessionStats>) = rayon::join(
         || {
@@ -106,12 +126,22 @@ pub fn collect(home: &Path, window: &Window) -> Vec<SessionStats> {
                 })
                 .collect()
         },
-        || sources.opencode.iter().flat_map(|db| opencode::read(db, window)).collect(),
+        || {
+            sources
+                .opencode
+                .iter()
+                .flat_map(|db| opencode::read(db, window))
+                .collect()
+        },
     );
     files.extend(dbs);
     // The same session can surface twice (e.g. channel databases): keep the
     // copy that examined the most history.
-    files.sort_by(|a, b| (a.runtime.id(), &a.id).cmp(&(b.runtime.id(), &b.id)).then(b.examined.cmp(&a.examined)));
+    files.sort_by(|a, b| {
+        (a.runtime.id(), &a.id)
+            .cmp(&(b.runtime.id(), &b.id))
+            .then(b.examined.cmp(&a.examined))
+    });
     files.dedup_by(|a, b| a.runtime == b.runtime && a.id == b.id);
     files
 }

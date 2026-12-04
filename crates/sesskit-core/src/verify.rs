@@ -3,13 +3,14 @@
 //! Emits counts and timings only — never private content or file paths.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime};
 
 use crate::envelope::ApiError;
+use crate::models::ConversationMessage;
 use crate::parsers::{parser_by_id, registered_parsers, ScanOptions};
 use crate::skills::extract_skills_from_events;
-use crate::transcript::load_events;
+use crate::transcript::{load_events, TranscriptEvent};
 
 #[derive(Debug, Clone)]
 pub struct VerifyQuery {
@@ -17,6 +18,83 @@ pub struct VerifyQuery {
     pub runtimes: Vec<String>,
     pub sample: usize,
     pub include_missing_cwd: bool,
+}
+
+fn history_signature(path: &Path) -> Vec<Option<(u64, Option<SystemTime>)>> {
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    [
+        path.to_path_buf(),
+        PathBuf::from(wal),
+        path.join("prompt_history.json"),
+        path.join("store.db"),
+        path.join("store.db-wal"),
+    ]
+    .iter()
+    .map(|p| {
+        std::fs::metadata(p)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()))
+    })
+    .collect()
+}
+
+fn normalize(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+// Some plain readers join multiple blocks. Match ordered text within each
+// role run rather than treating a contiguous sequence number as proof of parity.
+fn covers_conversation(
+    runtime: &str,
+    messages: &[ConversationMessage],
+    events: &[TranscriptEvent],
+) -> bool {
+    let mut spans: Vec<(&str, String)> = Vec::new();
+    for e in events {
+        let role = match e.event_type {
+            "user_message" => "user",
+            "assistant_message" => "assistant",
+            _ => continue,
+        };
+        let Some(text) = e.text.as_deref() else {
+            continue;
+        };
+        let text = if runtime == "pi" && role == "user" {
+            normalize(&crate::parsers::pi::strip_skill_blocks(text))
+        } else {
+            normalize(text)
+        };
+        if text.is_empty() {
+            continue;
+        }
+        if let Some((last_role, prior)) = spans.last_mut().filter(|(r, _)| *r == role) {
+            let _ = last_role;
+            prior.push(' ');
+            prior.push_str(&text);
+        } else {
+            spans.push((role, text));
+        }
+    }
+    let mut span_idx = 0;
+    let mut offset = 0;
+    messages.iter().all(|m| {
+        let expected = normalize(&m.text);
+        if expected.is_empty() {
+            return false;
+        }
+        while let Some((role, body)) = spans.get(span_idx) {
+            if *role == m.role {
+                if let Some(i) = body[offset..].find(&expected) {
+                    offset += i + expected.len();
+                    return true;
+                }
+            }
+            span_idx += 1;
+            offset = 0;
+        }
+        false
+    })
 }
 
 pub fn run_verify(q: &VerifyQuery) -> Result<(serde_json::Value, bool), ApiError> {
@@ -46,11 +124,18 @@ pub fn run_verify(q: &VerifyQuery) -> Result<(serde_json::Value, bool), ApiError
     let mut total_events = 0usize;
     let mut total_skills = 0usize;
     let mut total_failures = 0usize;
+    let mut total_inconclusive = 0usize;
+    let mut total_unverified = 0usize;
 
     for parser in &parsers {
         let rt_t0 = Instant::now();
         let rt_id = parser.id().to_string();
-        let sessions = match parser.scan_sessions(&opts) {
+        let scanned = if q.sample == 0 {
+            Ok(Vec::new())
+        } else {
+            parser.scan_sessions(&opts)
+        };
+        let sessions = match scanned {
             Ok(s) => s,
             Err(_) => {
                 total_failures += 1;
@@ -58,6 +143,7 @@ pub fn run_verify(q: &VerifyQuery) -> Result<(serde_json::Value, bool), ApiError
                     rt_id,
                     serde_json::json!({
                         "passed": false,
+                        "verification_state": "failed",
                         "scanned": 0,
                         "loaded": 0,
                         "failures": 1,
@@ -72,28 +158,46 @@ pub fn run_verify(q: &VerifyQuery) -> Result<(serde_json::Value, bool), ApiError
         let mut rt_events = 0usize;
         let mut rt_skills = 0usize;
         let mut failures = 0usize;
+        let mut inconclusive = 0usize;
+        let mut projection_mismatches = 0usize;
 
         for session in &sessions {
-            match parser.load_conversation(session, false) {
-                Ok(_) => loaded += 1,
-                Err(_) => {
-                    failures += 1;
-                    continue;
-                }
+            let path = Path::new(&session.path);
+            let before = history_signature(path);
+            let messages = parser.load_conversation(session, true);
+            let events = load_events(session);
+            if before != history_signature(path) {
+                inconclusive += 1;
+                continue;
             }
-            match load_events(session) {
-                Ok(events) => {
-                    // Check seq monotonicity (1..=N)
+            match (messages, events) {
+                (Ok(messages), Ok(events)) => {
+                    loaded += 1;
                     let seq_ok = events.iter().enumerate().all(|(i, ev)| ev.seq == i + 1);
-                    if !seq_ok {
+                    let projection_ok = covers_conversation(&session.source, &messages, &events);
+                    if !projection_ok {
+                        projection_mismatches += 1;
+                    }
+                    if !seq_ok || !projection_ok {
                         failures += 1;
                     }
                     rt_events += events.len();
                     rt_skills += extract_skills_from_events(&events).len();
                 }
-                Err(_) => failures += 1,
+                _ => failures += 1,
             }
         }
+        total_inconclusive += inconclusive;
+        total_unverified += usize::from(sessions.is_empty());
+        let state = if failures > 0 {
+            "failed"
+        } else if inconclusive > 0 {
+            "inconclusive"
+        } else if sessions.is_empty() {
+            "unverified"
+        } else {
+            "passed"
+        };
 
         total_scanned += sessions.len();
         total_loaded += loaded;
@@ -104,7 +208,10 @@ pub fn run_verify(q: &VerifyQuery) -> Result<(serde_json::Value, bool), ApiError
         per_runtime.insert(
             rt_id,
             serde_json::json!({
-                "passed": failures == 0,
+                "passed": state == "passed",
+                "verification_state": state,
+                "inconclusive": inconclusive,
+                "projection_mismatches": projection_mismatches,
                 "scanned": sessions.len(),
                 "loaded": loaded,
                 "events": rt_events,
@@ -115,9 +222,19 @@ pub fn run_verify(q: &VerifyQuery) -> Result<(serde_json::Value, bool), ApiError
         );
     }
 
-    let passed = total_failures == 0;
+    let state = if total_failures > 0 {
+        "failed"
+    } else if total_inconclusive > 0 {
+        "inconclusive"
+    } else if total_unverified > 0 {
+        "unverified"
+    } else {
+        "passed"
+    };
+    let passed = state == "passed";
     let report = serde_json::json!({
         "passed": passed,
+        "verification_state": state,
         "sample": q.sample,
         "totals": {
             "scanned": total_scanned,
@@ -125,6 +242,8 @@ pub fn run_verify(q: &VerifyQuery) -> Result<(serde_json::Value, bool), ApiError
             "events": total_events,
             "skills": total_skills,
             "failures": total_failures,
+            "inconclusive": total_inconclusive,
+            "unverified_runtimes": total_unverified,
             "elapsed_ms": t0.elapsed().as_millis() as u64,
         },
         "runtimes": per_runtime,

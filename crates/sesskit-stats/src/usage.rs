@@ -55,7 +55,11 @@ impl Normalized {
     ) -> Self {
         let parts = [input, cache_read, cache_write];
         let present: Vec<i64> = parts.iter().flatten().copied().collect();
-        let input_total = if present.is_empty() { None } else { Some(present.iter().sum()) };
+        let input_total = if present.is_empty() {
+            None
+        } else {
+            Some(present.iter().sum())
+        };
         let total = match (input_total, output) {
             (Some(i), Some(o)) => Some(i + o),
             _ => None,
@@ -113,6 +117,7 @@ pub struct Record {
     pub ts: Option<f64>,
     /// Stable position, used where the reference keys groups by usage id.
     pub index: usize,
+    pub observation_indices: Vec<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -130,7 +135,11 @@ fn record_key(obs: &Observation, position: usize) -> Key {
     }
     if obs.counter == Counter::Cumulative {
         if let Some(turn) = &obs.turn_id {
-            return Key::Counter(turn.clone(), obs.counter_name.clone().unwrap_or_default(), obs.scope);
+            return Key::Counter(
+                turn.clone(),
+                obs.counter_name.clone().unwrap_or_default(),
+                obs.scope,
+            );
         }
         if obs.scope == Scope::Session {
             if let Some(sid) = &obs.scope_id {
@@ -155,20 +164,25 @@ fn attributed_model(obs: &Observation) -> Option<String> {
 /// Collapse proven duplicates, fold cumulative revisions, keep the rest.
 pub fn reconcile(observations: &[Observation]) -> Vec<Record> {
     let mut order: Vec<Key> = Vec::new();
-    let mut groups: HashMap<Key, Vec<&Observation>> = HashMap::new();
+    let mut groups: HashMap<Key, Vec<usize>> = HashMap::new();
     for (i, obs) in observations.iter().enumerate() {
         let key = record_key(obs, i);
         let entry = groups.entry(key.clone()).or_default();
         if entry.is_empty() {
             order.push(key);
         }
-        entry.push(obs);
+        entry.push(i);
     }
     let mut records = Vec::new();
     for key in order {
         let members = &groups[&key];
-        let first = members[0];
-        let push = |records: &mut Vec<Record>, standing, src: &Observation, normalized: Normalized, model, ts| {
+        let first = &observations[members[0]];
+        let push = |records: &mut Vec<Record>,
+                    standing,
+                    src: &Observation,
+                    normalized: Normalized,
+                    model,
+                    ts| {
             let index = records.len();
             records.push(Record {
                 standing,
@@ -180,19 +194,50 @@ pub fn reconcile(observations: &[Observation]) -> Vec<Record> {
                 model,
                 ts,
                 index,
+                observation_indices: members.clone(),
             });
         };
         if members.len() == 1 {
-            let standing = if matches!(key, Key::Record(_)) { Standing::Ambiguous } else { Standing::Firm };
-            push(&mut records, standing, first, first.normalized.clone(), attributed_model(first), first.ts);
-        } else if members.iter().skip(1).all(|m| m.normalized == first.normalized) {
-            push(&mut records, Standing::Firm, first, first.normalized.clone(), attributed_model(first), first.ts);
+            let standing = if matches!(key, Key::Record(_)) {
+                Standing::Ambiguous
+            } else {
+                Standing::Firm
+            };
+            push(
+                &mut records,
+                standing,
+                first,
+                first.normalized.clone(),
+                attributed_model(first),
+                first.ts,
+            );
+        } else if members
+            .iter()
+            .skip(1)
+            .all(|&i| observations[i].normalized == first.normalized)
+        {
+            push(
+                &mut records,
+                Standing::Firm,
+                first,
+                first.normalized.clone(),
+                attributed_model(first),
+                first.ts,
+            );
         } else if matches!(key, Key::Counter(..) | Key::SessionCounter(..)) {
-            let latest = members[members.len() - 1];
+            let latest = &observations[members[members.len() - 1]];
             // Turn id of a folded counter is the group's first member's.
-            push(&mut records, Standing::Firm, first, latest.normalized.clone(), attributed_model(latest), latest.ts);
+            push(
+                &mut records,
+                Standing::Firm,
+                first,
+                latest.normalized.clone(),
+                attributed_model(latest),
+                latest.ts,
+            );
         } else {
-            for member in members {
+            for &member_index in members {
+                let member = &observations[member_index];
                 let index = records.len();
                 records.push(Record {
                     standing: Standing::Conflicted,
@@ -204,6 +249,7 @@ pub fn reconcile(observations: &[Observation]) -> Vec<Record> {
                     model: attributed_model(member),
                     ts: member.ts,
                     index,
+                    observation_indices: vec![member_index],
                 });
             }
         }
@@ -220,6 +266,7 @@ struct GroupView<'a> {
 /// One contributing amount with the native time and model it is attributed to.
 #[derive(Clone, Debug)]
 pub struct Contribution {
+    pub index: usize,
     pub tokens: i64,
     pub ts: Option<f64>,
     pub model: Option<String>,
@@ -227,9 +274,14 @@ pub struct Contribution {
 
 /// `known_total` of total tokens over `records`, plus its time-attributed parts.
 pub fn known_total(records: &[&Record]) -> (Option<i64>, Vec<Contribution>) {
-    let firm: Vec<&Record> = records.iter().copied().filter(|r| r.standing == Standing::Firm).collect();
+    let firm: Vec<&Record> = records
+        .iter()
+        .copied()
+        .filter(|r| r.standing == Standing::Firm)
+        .collect();
     let is_detail = |r: &Record| {
-        r.counter == Counter::Absolute && matches!(r.scope, Scope::Call | Scope::Message | Scope::Turn)
+        r.counter == Counter::Absolute
+            && matches!(r.scope, Scope::Call | Scope::Message | Scope::Turn)
     };
     let details: Vec<&Record> = firm.iter().copied().filter(|r| is_detail(r)).collect();
     let turn_cumulatives: Vec<&Record> = firm
@@ -241,7 +293,10 @@ pub fn known_total(records: &[&Record]) -> (Option<i64>, Vec<Contribution>) {
     let mut order: Vec<String> = Vec::new();
     let mut groups: HashMap<String, Vec<&Record>> = HashMap::new();
     for r in details.iter().chain(turn_cumulatives.iter()) {
-        let key = r.turn_id.clone().unwrap_or_else(|| format!("@record:{}", r.index));
+        let key = r
+            .turn_id
+            .clone()
+            .unwrap_or_else(|| format!("@record:{}", r.index));
         let entry = groups.entry(key.clone()).or_default();
         if entry.is_empty() {
             order.push(key);
@@ -255,7 +310,9 @@ pub fn known_total(records: &[&Record]) -> (Option<i64>, Vec<Contribution>) {
         let fine: Vec<&Record> = members
             .iter()
             .copied()
-            .filter(|r| r.counter == Counter::Absolute && matches!(r.scope, Scope::Call | Scope::Message))
+            .filter(|r| {
+                r.counter == Counter::Absolute && matches!(r.scope, Scope::Call | Scope::Message)
+            })
             .collect();
         let mut turn_totals: Vec<&Record> = members
             .iter()
@@ -272,7 +329,11 @@ pub fn known_total(records: &[&Record]) -> (Option<i64>, Vec<Contribution>) {
             .filter(|r| !member_details.iter().any(|d| std::ptr::eq(*d, *r)))
             .collect();
         if intervals.is_empty() {
-            views.push(GroupView { details: member_details, interval: None, unresolved: false });
+            views.push(GroupView {
+                details: member_details,
+                interval: None,
+                unresolved: false,
+            });
             continue;
         }
         let mut counters: Vec<(Option<String>, Option<String>, Scope)> = Vec::new();
@@ -283,10 +344,18 @@ pub fn known_total(records: &[&Record]) -> (Option<i64>, Vec<Contribution>) {
             }
         }
         if counters.len() > 1 {
-            views.push(GroupView { details: member_details, interval: None, unresolved: true });
+            views.push(GroupView {
+                details: member_details,
+                interval: None,
+                unresolved: true,
+            });
             continue;
         }
-        views.push(GroupView { details: member_details, interval: intervals.last().copied(), unresolved: false });
+        views.push(GroupView {
+            details: member_details,
+            interval: intervals.last().copied(),
+            unresolved: false,
+        });
     }
 
     let mut detail_total: Option<i64> = None;
@@ -296,18 +365,32 @@ pub fn known_total(records: &[&Record]) -> (Option<i64>, Vec<Contribution>) {
         if view.unresolved {
             continue;
         }
-        let detail_vals: Vec<(i64, Option<f64>, &Option<String>)> = view
+        let detail_vals: Vec<(usize, i64, Option<f64>, &Option<String>)> = view
             .details
             .iter()
-            .filter_map(|r| r.normalized.effective_total().map(|v| (v, r.ts, &r.model)))
+            .filter_map(|r| {
+                r.normalized
+                    .effective_total()
+                    .map(|v| (r.index, v, r.ts, &r.model))
+            })
             .collect();
-        let group_detail: Option<i64> =
-            if detail_vals.is_empty() { None } else { Some(detail_vals.iter().map(|(v, _, _)| v).sum()) };
+        let group_detail: Option<i64> = if detail_vals.is_empty() {
+            None
+        } else {
+            Some(detail_vals.iter().map(|(_, v, _, _)| v).sum())
+        };
         let add_details = |detail_total: &mut Option<i64>, parts: &mut Vec<Contribution>| {
             if let Some(g) = group_detail {
                 *detail_total = Some(detail_total.unwrap_or(0) + g);
                 parts.extend(
-                    detail_vals.iter().map(|(v, ts, model)| Contribution { tokens: *v, ts: *ts, model: (*model).clone() }),
+                    detail_vals
+                        .iter()
+                        .map(|(index, v, ts, model)| Contribution {
+                            index: *index,
+                            tokens: *v,
+                            ts: *ts,
+                            model: (*model).clone(),
+                        }),
                 );
             }
         };
@@ -326,7 +409,12 @@ pub fn known_total(records: &[&Record]) -> (Option<i64>, Vec<Contribution>) {
         }
         let residual = group_interval - group_detail.unwrap_or(0);
         interval_total = Some(interval_total.unwrap_or(0) + residual);
-        parts.push(Contribution { tokens: residual, ts: interval.ts, model: interval.model.clone() });
+        parts.push(Contribution {
+            index: interval.index,
+            tokens: residual,
+            ts: interval.ts,
+            model: interval.model.clone(),
+        });
         if group_detail.is_some() {
             add_details(&mut detail_total, &mut parts);
         }

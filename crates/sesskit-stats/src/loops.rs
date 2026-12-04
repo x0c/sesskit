@@ -537,10 +537,8 @@ where
                         ri_loops += 1;
                         in_step = true;
                     }
-                } else if matches!(
-                    pt,
-                    Some("function_call_output" | "custom_tool_call_output")
-                ) || (pt == Some("message") && role == Some("user"))
+                } else if matches!(pt, Some("function_call_output" | "custom_tool_call_output"))
+                    || (pt == Some("message") && role == Some("user"))
                 {
                     in_step = false;
                 }
@@ -566,11 +564,9 @@ where
                     Some("user_message" | "task_started" | "turn_aborted") => {
                         turn_has_agent_msg = false;
                     }
-                    Some("agent_message") => {
-                        if pl.message.0 {
-                            legacy_loops += 1;
-                            turn_has_agent_msg = true;
-                        }
+                    Some("agent_message") if pl.message.0 => {
+                        legacy_loops += 1;
+                        turn_has_agent_msg = true;
                     }
                     Some("task_complete") => {
                         if !turn_has_agent_msg && pl.last_agent_message.0 {
@@ -615,10 +611,7 @@ impl<'de> Deserialize<'de> for PiContentOutput {
                     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                         f.write_str("pi content part")
                     }
-                    fn visit_map<A: MapAccess<'de>>(
-                        self,
-                        mut map: A,
-                    ) -> Result<bool, A::Error> {
+                    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
                         let mut ptype: Option<String> = None;
                         let mut has_text = false;
                         let mut has_thinking = false;
@@ -659,10 +652,7 @@ impl<'de> Deserialize<'de> for PiContentOutput {
                     fn visit_unit<E: serde::de::Error>(self) -> Result<bool, E> {
                         Ok(false)
                     }
-                    fn visit_seq<A: SeqAccess<'de>>(
-                        self,
-                        mut seq: A,
-                    ) -> Result<bool, A::Error> {
+                    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
                         while seq.next_element::<IgnoredAny>()?.is_some() {}
                         Ok(false)
                     }
@@ -680,10 +670,7 @@ impl<'de> Deserialize<'de> for PiContentOutput {
             fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
                 Ok(PiContentOutput(!v.trim().is_empty()))
             }
-            fn visit_seq<A: SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 let mut valid = false;
                 while let Some(part_ok) = seq.next_element_seed(PartSeed)? {
                     valid |= part_ok;
@@ -773,9 +760,10 @@ where
             return Ok(true);
         }
         let is_message = row.kind.0.as_deref() == Some("message") && row.message.0.is_some();
-        let is_valid_assistant = row.message.0.as_ref().is_some_and(|m| {
-            is_message && m.role.0.as_deref() == Some("assistant") && m.content.0
-        });
+        let is_valid_assistant =
+            row.message.0.as_ref().is_some_and(|m| {
+                is_message && m.role.0.as_deref() == Some("assistant") && m.content.0
+            });
         entries.push(PiEntry {
             is_message,
             id: row.id.0,
@@ -1133,8 +1121,7 @@ pub fn cursor_from_store(path: &Path) -> CountResult {
     };
     let _ = conn.busy_timeout(Duration::from_millis(500));
     let _ = conn.execute_batch("PRAGMA mmap_size = 4294967296;");
-    let Ok(mut stmt) =
-        conn.prepare("SELECT data FROM blobs WHERE substr(data, 1, 1) = X'7B'")
+    let Ok(mut stmt) = conn.prepare("SELECT data FROM blobs WHERE substr(data, 1, 1) = X'7B'")
     else {
         return Ok(None);
     };
@@ -1212,10 +1199,12 @@ pub fn count_path(runtime: &str, path: &Path) -> CountResult {
 pub fn count_many(items: &[(String, String)]) -> Vec<(bool, Option<u64>)> {
     items
         .par_iter()
-        .map(|(runtime, path)| match count_path(runtime, Path::new(path)) {
-            Ok(count) => (true, count),
-            Err(FallbackError::NonStandardJson) => (false, None),
-        })
+        .map(
+            |(runtime, path)| match count_path(runtime, Path::new(path)) {
+                Ok(count) => (true, count),
+                Err(FallbackError::NonStandardJson) => (false, None),
+            },
+        )
         .collect()
 }
 
@@ -1301,11 +1290,8 @@ mod tests {
             let conn = Connection::open(&db).unwrap();
             conn.execute_batch("CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB);")
                 .unwrap();
-            conn.execute(
-                "INSERT INTO blobs VALUES ('0', X'010203')",
-                [],
-            )
-            .unwrap();
+            conn.execute("INSERT INTO blobs VALUES ('0', X'010203')", [])
+                .unwrap();
             assert_eq!(cursor_from_store(&db), Ok(None));
 
             conn.execute(
@@ -1322,7 +1308,10 @@ mod tests {
             .unwrap();
             conn.execute(
                 "INSERT INTO blobs VALUES ('3', ?)",
-                [br#"{"role":"tool","content":[{"type":"tool-result","toolCallId":"1"}]}"#.as_slice()],
+                [
+                    br#"{"role":"tool","content":[{"type":"tool-result","toolCallId":"1"}]}"#
+                        .as_slice(),
+                ],
             )
             .unwrap();
             conn.execute(
@@ -1353,15 +1342,24 @@ mod tests {
             codex_from_reader(std::io::Cursor::new(codex.as_bytes())),
             codex_from_bytes(codex.as_bytes())
         );
-        assert_eq!(codex_from_reader(std::io::Cursor::new(codex.as_bytes())), Ok(Some(2)));
+        assert_eq!(
+            codex_from_reader(std::io::Cursor::new(codex.as_bytes())),
+            Ok(Some(2))
+        );
 
         let invalid_pi = b"{\"type\":\"message\",\"id\":\"m1\",\"message\":{\"role\":\"assistant\",\"content\":\"hi\"}}\n";
         assert_eq!(pi_from_reader(std::io::Cursor::new(invalid_pi)), Ok(None));
         assert_eq!(pi_from_bytes(invalid_pi), Ok(None));
 
         let ag = b"{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"content\":\"ok\"}\r\n";
-        assert_eq!(antigravity_from_reader(std::io::Cursor::new(ag)), Ok(Some(1)));
+        assert_eq!(
+            antigravity_from_reader(std::io::Cursor::new(ag)),
+            Ok(Some(1))
+        );
         let claude = b"{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"content\":\"ok\"}}\n";
-        assert_eq!(claude_from_reader(std::io::Cursor::new(claude)), Ok(Some(1)));
+        assert_eq!(
+            claude_from_reader(std::io::Cursor::new(claude)),
+            Ok(Some(1))
+        );
     }
 }

@@ -1,13 +1,15 @@
-//! Preserved native token/cost usage engine (`sesskit.usage/v1`).
+//! Native observations and reconciled usage over one session.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{hash_map::DefaultHasher, BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
-use sesskit_stats::{antigravity, claude, codex, opencode, pi, SessionStats, Window};
+use serde_json::{json, Value};
+use sesskit_stats::usage::{self, Counter, Normalized, Observation, Record, Scope, Standing};
+use sesskit_stats::{antigravity, claude, codex, opencode, pi};
 
 use crate::commands::resolve_ref;
-use crate::envelope::ApiError;
+use crate::envelope::{ApiError, EXIT_ERROR};
 use crate::models::SessionInfo;
 use crate::parsers::ScanOptions;
 
@@ -23,63 +25,254 @@ pub struct UsageQuery {
     pub turn_id: Option<String>,
     pub message_id: Option<String>,
     pub models: Vec<String>,
+    pub active_branch: bool,
     pub scan_limit: usize,
     pub include_missing_cwd: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
-struct MetricSummary {
-    known_total: Option<i64>,
-    detail_total: Option<i64>,
-    interval_total: Option<i64>,
-    complete_total: Option<i64>,
-    reported_total: Option<i64>,
-    total_to_report: Option<i64>,
-    unattributed: Option<i64>,
-    coverage: &'static str,
-    contributing: Vec<String>,
+fn observations(session: &SessionInfo, active: bool) -> Result<Option<Vec<Observation>>, ApiError> {
+    let path = Path::new(&session.path);
+    let usage = match session.source.as_str() {
+        "claude" => claude::read_observations(path),
+        "codex" => codex::read_observations(path),
+        "pi" => pi::read_observations(path, active),
+        "antigravity" => antigravity::read_observations(path),
+        "opencode" => opencode::read_observations(path, &session.id).ok(),
+        _ => return Ok(None),
+    };
+    usage.map(Some).ok_or_else(|| {
+        ApiError::new(
+            "load_failed",
+            format!("cannot read usage history: {}", session.key()),
+            EXIT_ERROR,
+        )
+    })
 }
 
-impl MetricSummary {
-    fn from_total(val: Option<i64>, coverage: &'static str) -> Self {
-        Self {
-            known_total: val,
-            detail_total: val,
-            interval_total: None,
-            complete_total: if coverage == "complete" { val } else { None },
-            reported_total: val,
-            total_to_report: val,
-            unattributed: None,
-            coverage,
-            contributing: Vec::new(),
+fn scope_name(scope: Scope) -> &'static str {
+    match scope {
+        Scope::Call => "call",
+        Scope::Message => "message",
+        Scope::Turn => "turn",
+        Scope::Session => "session",
+        Scope::Unknown => "unknown",
+    }
+}
+
+fn counter_name(counter: Counter) -> &'static str {
+    match counter {
+        Counter::Absolute => "absolute",
+        Counter::Cumulative => "cumulative",
+        Counter::Unknown => "unknown",
+    }
+}
+
+fn standing_name(standing: Standing) -> &'static str {
+    match standing {
+        Standing::Firm => "firm",
+        Standing::Ambiguous => "ambiguous",
+        Standing::Conflicted => "conflicted",
+    }
+}
+
+fn record_id(runtime: &str, index: usize) -> String {
+    format!("{runtime}:rec:{index:04}")
+}
+
+fn observation_id(session: &str, index: usize) -> String {
+    format!("{session}:obs:{index:04}")
+}
+
+fn correlation(o: &Observation) -> Value {
+    json!({"response_id":o.response_id,"turn_id":o.turn_id,"message_id":o.message_id})
+}
+
+fn normalized(n: &Normalized) -> Value {
+    json!({"input_total":n.input_total,"input_uncached":n.input_uncached,"cache_read":n.cache_read,"cache_write":n.cache_write,
+        "output_total":n.output_total,"reasoning":n.reasoning,"total":n.total,"reported_total":n.reported_total,"cost":n.cost,
+        "currency":null,"cost_basis":"unknown","gaps":[],"derivation":[]})
+}
+
+fn operation(scope: Scope) -> &'static str {
+    match scope {
+        Scope::Call | Scope::Message => "model_call",
+        _ => "unknown",
+    }
+}
+
+fn item_observation(runtime: &str, session: &str, i: usize, o: &Observation) -> Value {
+    let location = if o.record.is_empty() {
+        format!("observation:{i}")
+    } else {
+        o.record.clone()
+    };
+    let n = &o.normalized;
+    json!({"observation_id":observation_id(session,i),"runtime":runtime,"record":location,
+        "scope":{"kind":scope_name(o.scope),"id":o.scope_id},"counter":{"kind":counter_name(o.counter),"name":o.counter_name},
+        "operation":operation(o.scope),"correlation":correlation(o),"model":o.model,
+        "usage":{"input":n.input_uncached.or(n.input_total),"output":n.output_total,"cache_read":n.cache_read,
+                 "cache_write":n.cache_write,"reasoning":n.reasoning,"total":n.reported_total.or(n.total),"cost":n.cost},
+        "cost_basis":"unknown","quality":"unknown","evidence":{"origin":"native","field":"usage","record":location}})
+}
+
+fn item_record(runtime: &str, session: &str, r: &Record, observations: &[Observation]) -> Value {
+    let first = &observations[r.observation_indices[0]];
+    let ids: Vec<_> = r
+        .observation_indices
+        .iter()
+        .map(|&i| observation_id(session, i))
+        .collect();
+    json!({"usage_id":record_id(runtime,r.index),"runtime":runtime,"observation_ids":ids,
+        "scope":{"kind":scope_name(r.scope),"id":first.scope_id},"counter":{"kind":counter_name(r.counter),"name":r.counter_name},
+        "operation":operation(r.scope),"correlation":correlation(first),"model":r.model,"standing":standing_name(r.standing),
+        "revision":if r.counter == Counter::Cumulative { ids.len().saturating_sub(1) } else { 0 },
+        "normalized":normalized(&r.normalized),"diagnostics":[]})
+}
+
+fn matches_observation(q: &UsageQuery, o: &Observation) -> bool {
+    if let Some(id) = &q.turn_id {
+        if o.turn_id.as_ref() != Some(id) {
+            return false;
         }
     }
-
-    fn not_recorded(coverage: &'static str) -> Self {
-        Self::from_total(None, coverage)
+    if let Some(id) = &q.message_id {
+        if o.message_id.as_ref() != Some(id) && o.response_id.as_ref() != Some(id) {
+            return false;
+        }
     }
+    q.models.is_empty()
+        || o.model
+            .as_ref()
+            .or(o.context_model.as_ref())
+            .is_some_and(|m| q.models.contains(m))
 }
 
-fn read_native_session_stats(session: &SessionInfo) -> Option<SessionStats> {
-    let window = Window {
-        start: 0.0,
-        end: f64::MAX,
-        full: true,
+type Metric = (&'static str, fn(&Normalized) -> Option<i64>);
+const METRICS: &[Metric] = &[
+    ("input_total", |n| n.input_total),
+    ("cache_read", |n| n.cache_read),
+    ("cache_write", |n| n.cache_write),
+    ("output_total", |n| n.output_total),
+    ("reasoning", |n| n.reasoning),
+    ("total_tokens", Normalized::effective_total),
+];
+
+fn metric(
+    runtime: &str,
+    records: &[&Record],
+    value: fn(&Normalized) -> Option<i64>,
+    default: &str,
+) -> Value {
+    let projected: Vec<_> = records
+        .iter()
+        .map(|r| {
+            let mut r = (*r).clone();
+            // Use the same non-overlap rules for each metric, without substituting
+            // native total tokens for an unknown component.
+            r.normalized = Normalized {
+                total: value(&r.normalized),
+                ..Default::default()
+            };
+            r
+        })
+        .collect();
+    let (total, parts) = usage::known_total(&projected.iter().collect::<Vec<_>>());
+    let record_by_index: BTreeMap<_, _> = projected
+        .iter()
+        .map(|record| (record.index, record))
+        .collect();
+    let mut detail = None;
+    let mut interval = None;
+    let mut ids = BTreeSet::new();
+    for part in parts {
+        let target = if record_by_index[&part.index].counter == Counter::Cumulative {
+            &mut interval
+        } else {
+            &mut detail
+        };
+        *target = Some(target.unwrap_or(0i64).saturating_add(part.tokens));
+        ids.insert(record_id(runtime, part.index));
+    }
+    let coverage = if records
+        .iter()
+        .any(|r| r.standing == Standing::Conflicted && value(&r.normalized).is_some())
+    {
+        "conflicted"
+    } else if total.is_some() {
+        "partial"
+    } else {
+        default
     };
-    let path = Path::new(&session.path);
-    match session.source.as_str() {
-        "claude" => claude::read(path, &window),
-        "codex" => codex::read(path, &window),
-        "pi" => pi::read(path, &window),
-        "antigravity" => antigravity::read(path, &window),
-        "opencode" => opencode::read(path, &window)
-            .into_iter()
-            .find(|s| s.id == session.id),
-        _ => None,
-    }
+    json!({"known_total":total,"detail_total":detail,"interval_total":interval,"complete_total":null,
+        "reported_total":null,"total_to_report":total,"unattributed":null,"coverage":coverage,"contributing":ids})
 }
 
-pub fn run_usage(q: &UsageQuery) -> Result<serde_json::Value, ApiError> {
+fn costs(runtime: &str, records: &[&Record], default: &str) -> Value {
+    let mut total = None;
+    let mut ids = Vec::new();
+    for r in records {
+        // No currency or billing basis is inferred for older collectors.
+        // Only direct call/message evidence with no declared turn counter is additive here.
+        if r.standing == Standing::Firm
+            && r.counter == Counter::Absolute
+            && r.turn_id.is_none()
+            && matches!(r.scope, Scope::Call | Scope::Message)
+        {
+            if let Some(cost) = r.normalized.cost {
+                total = Some(total.unwrap_or(0.0) + cost);
+                ids.push(record_id(runtime, r.index));
+            }
+        }
+    }
+    let coverage = if total.is_some() { "partial" } else { default };
+    let groups = if total.is_some() {
+        vec![json!({"currency":null,"basis":"unknown","total":total,"records":ids})]
+    } else {
+        Vec::new()
+    };
+    json!({"known_total":total,"detail_total":total,"complete_total":null,"unattributed":null,"coverage":coverage,"groups":groups,"contributing":ids})
+}
+
+fn page(
+    q: &UsageQuery,
+    reference: &str,
+    items: Vec<Value>,
+    counts: (usize, usize),
+    view: &str,
+) -> Result<Value, ApiError> {
+    let mut hash = DefaultHasher::new();
+    (
+        reference,
+        &q.detail,
+        &q.turn_id,
+        &q.message_id,
+        &q.models,
+        view,
+    )
+        .hash(&mut hash);
+    items.hash(&mut hash);
+    let prefix = format!("v2:{:016x}:", hash.finish());
+    let offset = if let Some(cursor) = &q.cursor {
+        cursor
+            .strip_prefix(&prefix)
+            .and_then(|n| n.parse::<usize>().ok())
+            .filter(|&n| n <= items.len())
+            .ok_or_else(|| ApiError::usage("invalid or stale usage cursor"))?
+    } else {
+        0
+    };
+    let end = offset
+        .saturating_add(q.limit.unwrap_or(100) as usize)
+        .min(items.len());
+    let cursor = (end < items.len()).then(|| format!("{prefix}{end}"));
+    Ok(
+        json!({"kind":q.detail,"items":items[offset..end],"returned":end-offset,"total":items.len(),
+        "has_more":cursor.is_some(),"cursor":cursor,"next_cursor":cursor,
+        "read_coverage":{"observed":counts.0,"records":counts.1},"scope":{"history_view":view},"omitted_native_subdivisions":0}),
+    )
+}
+
+pub fn run_usage(q: &UsageQuery) -> Result<Value, ApiError> {
     if !matches!(
         q.detail.as_str(),
         "summary" | "records" | "observations" | "messages"
@@ -93,242 +286,128 @@ pub fn run_usage(q: &UsageQuery) -> Result<serde_json::Value, ApiError> {
             "--limit/--cursor are only valid with --detail",
         ));
     }
-    if let Some(lim) = q.limit {
-        if lim <= 0 {
-            return Err(ApiError::usage("--limit must be positive"));
-        }
+    if q.limit.is_some_and(|n| n <= 0) {
+        return Err(ApiError::usage("--limit must be positive"));
     }
     if q.turn_id.is_some() && q.message_id.is_some() {
         return Err(ApiError::usage(
             "--turn-id and --message-id are mutually exclusive",
         ));
     }
-
-    let offset: usize = if let Some(ref raw_cur) = q.cursor {
-        raw_cur
-            .parse::<usize>()
-            .map_err(|_| ApiError::usage("malformed usage page cursor"))?
-    } else {
-        0
-    };
-
     let opts = ScanOptions {
+        home: q.home.clone(),
         limit: q.scan_limit,
         include_missing_cwd: q.include_missing_cwd,
-        home: q.home.clone(),
     };
     let session = resolve_ref(&q.session_ref, &opts)?;
-    let history_view = if session.source == "pi" {
+    let runtime = session.source.as_str();
+    let reference = session.key();
+    let active = q.active_branch && runtime == "pi";
+    let view = if active {
         "active_branch"
     } else {
         "all_branches"
     };
-
-    if matches!(session.source.as_str(), "cursor") {
-        let cov = "unsupported";
-        return Ok(serde_json::json!({
-            "schema": USAGE_SCHEMA_ID,
-            "session_ref": session.key(),
-            "runtime": session.source,
-            "state": "unsupported",
-            "history_view": history_view,
-            "watermark": false,
-            "entries_read": 0,
-            "models": [],
-            "summary": {
-                "session_ref": session.key(),
-                "runtime": session.source,
-                "history_view": history_view,
-                "coverage": cov,
-                "metrics": {
-                    "input_total": MetricSummary::not_recorded(cov),
-                    "cache_read": MetricSummary::not_recorded(cov),
-                    "cache_write": MetricSummary::not_recorded(cov),
-                    "output_total": MetricSummary::not_recorded(cov),
-                    "reasoning": MetricSummary::not_recorded(cov),
-                    "total_tokens": MetricSummary::not_recorded(cov),
-                },
-                "cost": {
-                    "known_total": serde_json::Value::Null,
-                    "detail_total": serde_json::Value::Null,
-                    "complete_total": serde_json::Value::Null,
-                    "unattributed": serde_json::Value::Null,
-                    "coverage": cov,
-                    "groups": [],
-                    "contributing": [],
-                },
-                "by_model": [],
-            },
-            "diagnostics": ["native usage data is not recorded by this runtime"],
-        }));
-    }
-
-    let stats_opt = read_native_session_stats(&session);
-    let Some(stats) = stats_opt else {
-        let cov = "not_recorded";
-        return Ok(serde_json::json!({
-            "schema": USAGE_SCHEMA_ID,
-            "session_ref": session.key(),
-            "runtime": session.source,
-            "state": "empty",
-            "history_view": history_view,
-            "watermark": true,
-            "entries_read": 0,
-            "models": [],
-            "summary": {
-                "session_ref": session.key(),
-                "runtime": session.source,
-                "history_view": history_view,
-                "coverage": cov,
-                "metrics": {
-                    "input_total": MetricSummary::not_recorded(cov),
-                    "cache_read": MetricSummary::not_recorded(cov),
-                    "cache_write": MetricSummary::not_recorded(cov),
-                    "output_total": MetricSummary::not_recorded(cov),
-                    "reasoning": MetricSummary::not_recorded(cov),
-                    "total_tokens": MetricSummary::not_recorded(cov),
-                },
-                "cost": {
-                    "known_total": serde_json::Value::Null,
-                    "detail_total": serde_json::Value::Null,
-                    "complete_total": serde_json::Value::Null,
-                    "unattributed": serde_json::Value::Null,
-                    "coverage": cov,
-                    "groups": [],
-                    "contributing": [],
-                },
-                "by_model": [],
-            },
-            "diagnostics": [],
-        }));
-    };
-
-    let allowed_models: BTreeSet<&str> = q.models.iter().map(String::as_str).collect();
-    let mut by_model_rows: Vec<serde_json::Value> = Vec::new();
-    let mut model_names: Vec<String> = Vec::new();
-    let mut filtered_total: i64 = 0;
-
-    for (model_opt, tokens) in &stats.window_models {
-        if !allowed_models.is_empty() {
-            match model_opt.as_deref() {
-                Some(m) if allowed_models.contains(m) => {}
-                _ => continue,
-            }
-        }
-        filtered_total += *tokens;
-        if let Some(m) = model_opt {
-            model_names.push(m.clone());
-        }
-        by_model_rows.push(serde_json::json!({
-            "model": model_opt,
-            "total_tokens": tokens,
-        }));
-    }
-
-    let known_total = if allowed_models.is_empty() {
-        stats.known_total.or(if stats.window_tokens > 0 {
-            Some(stats.window_tokens)
-        } else {
-            None
+    let available = observations(&session, active)?;
+    let supported = available.is_some();
+    let observations = available.unwrap_or_default();
+    let records = usage::reconcile(&observations);
+    let selected: Vec<_> = records
+        .iter()
+        .filter(|r| {
+            r.observation_indices
+                .iter()
+                .any(|&i| matches_observation(q, &observations[i]))
         })
-    } else if filtered_total > 0 {
-        Some(filtered_total)
+        .collect();
+    let selected_index: BTreeSet<_> = selected
+        .iter()
+        .flat_map(|r| r.observation_indices.iter().copied())
+        .collect();
+    let models: BTreeSet<_> = observations
+        .iter()
+        .filter_map(|o| o.model.as_ref().or(o.context_model.as_ref()))
+        .collect();
+    let default = if !supported {
+        "unsupported"
+    } else if selected.is_empty() {
+        "not_recorded"
     } else {
-        None
+        "unknown"
     };
-
-    let (state, cov) = if known_total.is_some() {
-        ("available", "complete")
-    } else {
-        ("empty", "not_recorded")
-    };
-
-    let mut payload = serde_json::json!({
-        "schema": USAGE_SCHEMA_ID,
-        "session_ref": session.key(),
-        "runtime": session.source,
-        "state": state,
-        "history_view": history_view,
-        "watermark": true,
-        "entries_read": stats.activity.len(),
-        "models": model_names,
-        "matched_records": by_model_rows.len(),
-        "unlinked_records": 0,
-        "summary": {
-            "session_ref": session.key(),
-            "runtime": session.source,
-            "history_view": history_view,
-            "coverage": cov,
-            "metrics": {
-                "input_total": MetricSummary::not_recorded("not_recorded"),
-                "cache_read": MetricSummary::not_recorded("not_recorded"),
-                "cache_write": MetricSummary::not_recorded("not_recorded"),
-                "output_total": MetricSummary::not_recorded("not_recorded"),
-                "reasoning": MetricSummary::not_recorded("not_recorded"),
-                "total_tokens": MetricSummary::from_total(known_total, cov),
-            },
-            "cost": {
-                "known_total": serde_json::Value::Null,
-                "detail_total": serde_json::Value::Null,
-                "complete_total": serde_json::Value::Null,
-                "unattributed": serde_json::Value::Null,
-                "coverage": "not_recorded",
-                "groups": [],
-                "contributing": [],
-            },
-            "by_model": by_model_rows,
-        },
-        "diagnostics": [],
-    });
-
-    let mut selectors: BTreeMap<&str, serde_json::Value> = BTreeMap::new();
-    if let Some(ref tid) = q.turn_id {
-        selectors.insert("turn_id", serde_json::json!(tid));
-    }
-    if let Some(ref mid) = q.message_id {
-        selectors.insert("message_id", serde_json::json!(mid));
-    }
-    if !q.models.is_empty() {
-        selectors.insert("models", serde_json::json!(q.models));
-    }
-    if !selectors.is_empty() {
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert(
-                "selectors".to_string(),
-                serde_json::to_value(selectors).unwrap_or_default(),
-            );
+    let metrics: BTreeMap<_, _> = METRICS
+        .iter()
+        .map(|&(name, value)| (name, metric(runtime, &selected, value, default)))
+        .collect();
+    let coverage = metrics["total_tokens"]["coverage"]
+        .as_str()
+        .unwrap_or(default);
+    let mut by_model = Vec::new();
+    for model in &models {
+        let subset: Vec<_> = selected
+            .iter()
+            .copied()
+            .filter(|r| r.model.as_ref() == Some(*model))
+            .collect();
+        if subset.is_empty() {
+            continue;
         }
+        by_model.push(json!({"model":model,"provider":null,"records":subset.len(),
+            "input_total":metric(runtime,&subset,|n| n.input_total,default)["known_total"],
+            "output_total":metric(runtime,&subset,|n| n.output_total,default)["known_total"],
+            "total_tokens":metric(runtime,&subset,Normalized::effective_total,default)["known_total"]}));
     }
-
+    let diagnostics = if q.active_branch && !active {
+        vec!["active-branch usage is available only for Pi; read all branches"]
+    } else {
+        Vec::new()
+    };
+    let mut payload = json!({"schema":USAGE_SCHEMA_ID,"session_ref":reference,"runtime":runtime,"history_view":view,
+        "state":if !supported { "unsupported" } else if observations.is_empty() { "empty" } else { "available" },
+        "watermark":supported,"models":models,"matched_records":selected.len(),"unlinked_records":0,"diagnostics":diagnostics,
+        "summary":{"session_ref":reference,"runtime":runtime,"history_view":view,"coverage":coverage,
+            "metrics":metrics,"cost":costs(runtime,&selected,default),"by_model":by_model}});
+    if q.turn_id.is_some() || q.message_id.is_some() || !q.models.is_empty() {
+        let mut selectors = serde_json::Map::new();
+        if let Some(id) = &q.turn_id {
+            selectors.insert("turn_id".into(), json!(id));
+        }
+        if let Some(id) = &q.message_id {
+            selectors.insert("message_id".into(), json!(id));
+        }
+        if !q.models.is_empty() {
+            selectors.insert("models".into(), json!(q.models));
+        }
+        payload["selectors"] = Value::Object(selectors);
+    }
     if q.detail != "summary" {
-        let items = payload["summary"]["by_model"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        if offset > items.len() {
-            return Err(ApiError::usage("cursor offset beyond available items"));
-        }
-        let page_size = q.limit.unwrap_or(50) as usize;
-        let end = (offset + page_size).min(items.len());
-        let page = items[offset..end].to_vec();
-        let next_cursor = if end < items.len() {
-            Some(end.to_string())
-        } else {
-            None
+        let items = match q.detail.as_str() {
+            "records" => selected
+                .iter()
+                .map(|r| item_record(runtime, &reference, r, &observations))
+                .collect(),
+            "observations" => selected_index
+                .iter()
+                .map(|&i| item_observation(runtime, &reference, i, &observations[i]))
+                .collect(),
+            _ => {
+                let mut seen = BTreeSet::new();
+                selected_index.iter().filter_map(|&i| {
+                    let o = &observations[i];
+                    let message = o.message_id.as_ref().or(o.response_id.as_ref())?;
+                    if !matches!(o.scope,Scope::Message | Scope::Call) || !seen.insert(message) { return None; }
+                    Some(json!({"seq":i+1,"message_id":message,"response_id":o.response_id,"turn_id":o.turn_id,
+                        "model":o.model,"requested_model":null,"provider":null,"attribution":"message"}))
+                }).collect()
+            }
         };
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert(
-                "detail".to_string(),
-                serde_json::json!({
-                    "kind": q.detail,
-                    "items": page,
-                    "returned": page.len(),
-                    "total": items.len(),
-                    "next_cursor": next_cursor,
-                }),
-            );
-        }
+        payload["detail"] = page(
+            q,
+            &reference,
+            items,
+            (observations.len(), records.len()),
+            view,
+        )?;
     }
-
     Ok(payload)
 }

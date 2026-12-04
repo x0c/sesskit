@@ -19,7 +19,7 @@ use crate::timeutil::format_message_time;
 
 pub struct CodexParser;
 
-fn codex_home(home: &Path) -> PathBuf {
+pub(crate) fn codex_home(home: &Path) -> PathBuf {
     env_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex"))
 }
 
@@ -33,7 +33,11 @@ fn load_session_index(home: &Path) -> HashMap<String, String> {
         let Some(entry) = jsonl::parse(line) else {
             continue;
         };
-        let Some(id) = entry.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        let Some(id) = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
         if let Some(name) = entry
@@ -51,8 +55,11 @@ fn load_session_index(home: &Path) -> HashMap<String, String> {
 fn extract_uuid_from_filename(path: &Path) -> Option<String> {
     let stem = path.file_stem()?.to_str()?;
     // Filename pattern: rollout-YYYY-MM-DDTHH-MM-SS-<uuid>
-    if stem.len() >= 36 {
-        let tail = &stem[stem.len() - 36..];
+    if let Some(tail) = stem
+        .len()
+        .checked_sub(36)
+        .and_then(|offset| stem.get(offset..))
+    {
         let hyphen_positions = [8, 13, 18, 23];
         if hyphen_positions
             .iter()
@@ -104,7 +111,7 @@ fn response_message_text(payload: &Value, expected_role: &str) -> String {
     parts.join("\n").trim().to_string()
 }
 
-fn user_message_text(entry: &Value) -> String {
+pub(crate) fn user_message_text(entry: &Value) -> String {
     let entry_type = entry.get("type").and_then(Value::as_str).unwrap_or("");
     let Some(payload) = entry.get("payload") else {
         return String::new();
@@ -130,7 +137,7 @@ fn user_message_text(entry: &Value) -> String {
     }
 }
 
-fn assistant_message_text(entry: &Value) -> String {
+pub(crate) fn assistant_message_text(entry: &Value) -> String {
     let entry_type = entry.get("type").and_then(Value::as_str).unwrap_or("");
     let Some(payload) = entry.get("payload") else {
         return String::new();
@@ -151,7 +158,7 @@ fn assistant_message_text(entry: &Value) -> String {
     String::new()
 }
 
-fn task_complete_error_text(payload: &Value) -> Option<String> {
+pub(crate) fn task_complete_error_text(payload: &Value) -> Option<String> {
     let err = payload.get("error")?;
     if let Some(s) = err.as_str() {
         let t = s.trim();
@@ -191,7 +198,7 @@ fn parse_session_file(
     let mut event_time: Option<f64> = None;
 
     for (idx, line) in jsonl::lines(&bytes, 0).enumerate() {
-        let Some(entry) = jsonl::parse(line) else {
+        let Some(entry) = sesskit_stats::projection::listing_value(line, "codex_list") else {
             continue;
         };
         if !entry.is_object() {
@@ -202,6 +209,11 @@ fn parse_session_file(
 
         if entry_type == "session_meta" {
             if let Some(p) = payload {
+                if p["thread_source"].as_str() == Some("subagent")
+                    || p["source"].get("subagent").is_some()
+                {
+                    return None;
+                }
                 if session_id.is_none() {
                     session_id = p
                         .get("id")
@@ -210,7 +222,11 @@ fn parse_session_file(
                         .map(str::to_string);
                 }
                 if cwd.is_empty() {
-                    if let Some(c) = p.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    if let Some(c) = p
+                        .get("cwd")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
                         cwd = c.to_string();
                     }
                 }
@@ -324,7 +340,9 @@ fn parse_session_file(
         .chars()
         .take(60)
         .collect();
-    let loop_count = sesskit_stats::loops::codex_from_bytes(&bytes).ok().flatten();
+    let loop_count = sesskit_stats::loops::codex_from_bytes(&bytes)
+        .ok()
+        .flatten();
 
     Some(SessionInfo {
         source: "codex".to_string(),
@@ -363,21 +381,55 @@ impl RuntimeParser for CodexParser {
         let index = load_session_index(&opts.home);
         let mut files = Vec::new();
         collect_jsonl_files(&root, 4, &mut files);
-        files.sort_by(|a, b| b.1.total_cmp(&a.1));
+        files.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
 
-        let scan_cap = opts.limit.saturating_mul(4).max(40);
-        let candidates = &files[..files.len().min(scan_cap)];
-
-        let mut sessions: Vec<SessionInfo> = candidates
-            .par_iter()
-            .filter_map(|(path, mtime, size)| {
-                parse_session_file(path, *mtime, *size, &index, opts)
-            })
-            .collect();
-
+        // Select via file freshness, as the released scanner did. Once the
+        // quota is filled, older files need not have their rollout decoded.
+        let mut sessions = Vec::new();
+        let mut remaining = files.as_slice();
+        let workers = rayon::current_num_threads().max(1);
+        while sessions.len() < opts.limit && !remaining.is_empty() {
+            let batch_size = (opts.limit - sessions.len())
+                .min(workers.saturating_mul(4))
+                .max(1);
+            let (batch, rest) = remaining.split_at(batch_size.min(remaining.len()));
+            let found: Vec<_> = batch
+                .par_iter()
+                .map(|(path, mtime, size)| parse_session_file(path, *mtime, *size, &index, opts))
+                .collect();
+            sessions.extend(found.into_iter().flatten());
+            remaining = rest;
+        }
         sessions.sort_by(|a, b| b.mtime.total_cmp(&a.mtime));
-        sessions.truncate(opts.limit);
         Ok(sessions)
+    }
+
+    fn find_exact(&self, id: &str, opts: &ScanOptions) -> Option<SessionInfo> {
+        if id.len() != 36
+            || !id.bytes().enumerate().all(|(i, b)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_hexdigit()
+                }
+            })
+        {
+            return None;
+        }
+        let mut files = Vec::new();
+        collect_jsonl_files(&codex_home(&opts.home).join("sessions"), 4, &mut files);
+        let index = load_session_index(&opts.home);
+        let rollout_suffix = format!("{id}_");
+        files
+            .into_iter()
+            .filter(|(path, _, _)| {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|stem| stem.ends_with(id) || stem.contains(&rollout_suffix))
+            })
+            .filter_map(|(path, mtime, size)| parse_session_file(&path, mtime, size, &index, opts))
+            .filter(|session| session.id == id)
+            .max_by(|a, b| a.mtime.total_cmp(&b.mtime))
     }
 
     fn load_conversation(

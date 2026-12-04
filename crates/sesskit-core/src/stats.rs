@@ -110,7 +110,10 @@ pub fn active_intervals(times: &[f64]) -> Vec<(f64, f64)> {
         }
         merged.push((t, t));
     }
-    merged.into_iter().map(|(s, e)| (s, e + EVENT_TAIL)).collect()
+    merged
+        .into_iter()
+        .map(|(s, e)| (s, e + EVENT_TAIL))
+        .collect()
 }
 
 /// Clip an interval to `[start, end]`; returns `None` when disjoint or touching at a single point.
@@ -412,8 +415,30 @@ mod tests {
 
     #[test]
     fn rollup_projects_groups_missing_cwd() {
-        let s1 = summarize_session("claude", "a", "a", "", "", &[10.0], 0.0, 100.0, None, "complete");
-        let s2 = summarize_session("codex", "b", "b", "", "", &[20.0], 0.0, 100.0, None, "complete");
+        let s1 = summarize_session(
+            "claude",
+            "a",
+            "a",
+            "",
+            "",
+            &[10.0],
+            0.0,
+            100.0,
+            None,
+            "complete",
+        );
+        let s2 = summarize_session(
+            "codex",
+            "b",
+            "b",
+            "",
+            "",
+            &[20.0],
+            0.0,
+            100.0,
+            None,
+            "complete",
+        );
         let groups = rollup_projects(&[s1, s2]);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].cwd, MISSING_CWD_KEY);

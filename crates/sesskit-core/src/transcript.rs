@@ -12,7 +12,9 @@ use crate::describe::RUNTIMES;
 use crate::envelope::{ok, ApiError, EXIT_USAGE};
 use crate::models::{SessionInfo, DEFAULT_LIST_FIELDS};
 use crate::parsers::{parse_json_timestamp, parser_by_id, ScanOptions};
-use crate::paths::{assert_not_history_path, atomic_write_json};
+use crate::paths::{assert_safe_output, atomic_write_json};
+
+mod sqlite;
 
 pub const TRANSCRIPT_SCHEMA_ID: &str = "sesskit.transcript/v1";
 
@@ -50,11 +52,36 @@ pub struct TranscriptEvent {
 
 struct Sink {
     events: Vec<TranscriptEvent>,
+    offset: usize,
+    previous: Option<(String, Option<String>)>,
 }
 
 impl Sink {
     fn new() -> Self {
-        Self { events: Vec::new() }
+        Self {
+            events: Vec::new(),
+            offset: 0,
+            previous: None,
+        }
+    }
+
+    fn after(previous: &[Value]) -> Self {
+        let last = previous.last();
+        let previous_text = last.and_then(|e| {
+            Some((
+                e["type"].as_str()?.to_owned(),
+                e["text"].as_str().map(str::to_owned),
+            ))
+        });
+        Self {
+            events: Vec::new(),
+            offset: previous.len(),
+            previous: previous_text,
+        }
+    }
+
+    fn next_seq(&self) -> usize {
+        self.offset + self.events.len() + 1
     }
 
     fn push_text(&mut self, event_type: &'static str, ts: Option<f64>, text: String) {
@@ -62,7 +89,7 @@ impl Sink {
         if trimmed.is_empty() {
             return;
         }
-        let seq = self.events.len() + 1;
+        let seq = self.next_seq();
         self.events.push(TranscriptEvent {
             event_type,
             seq,
@@ -78,6 +105,20 @@ impl Sink {
         });
     }
 
+    fn push_distinct_text(&mut self, event_type: &'static str, ts: Option<f64>, text: String) {
+        let duplicate = if let Some(last) = self.events.last() {
+            last.event_type == event_type && last.text.as_deref() == Some(text.trim())
+        } else {
+            self.previous.as_ref().is_some_and(|(kind, text_before)| {
+                kind == event_type && text_before.as_deref() == Some(text.trim())
+            })
+        };
+        if duplicate {
+            return;
+        }
+        self.push_text(event_type, ts, text);
+    }
+
     fn push_tool_call(
         &mut self,
         ts: Option<f64>,
@@ -85,7 +126,7 @@ impl Sink {
         name: String,
         input: Option<Value>,
     ) {
-        let seq = self.events.len() + 1;
+        let seq = self.next_seq();
         let kind = classify_tool(&name).to_string();
         self.events.push(TranscriptEvent {
             event_type: "tool_call",
@@ -109,7 +150,7 @@ impl Sink {
         status: Option<String>,
         output: Option<Value>,
     ) {
-        let seq = self.events.len() + 1;
+        let seq = self.next_seq();
         self.events.push(TranscriptEvent {
             event_type: "tool_result",
             seq,
@@ -173,13 +214,8 @@ fn load_pi_events(path: &str) -> Result<Vec<TranscriptEvent>, ApiError> {
     let bytes = std::fs::read(path)
         .map_err(|e| ApiError::not_found(format!("cannot read Pi history {path}: {e}")))?;
     let mut sink = Sink::new();
-    for line in jsonl::lines(&bytes, 0) {
-        let Some(entry) = jsonl::parse(line) else {
-            continue;
-        };
-        if entry.get("type").and_then(Value::as_str) != Some("message") {
-            continue;
-        }
+    let entries: Vec<_> = jsonl::lines(&bytes, 0).filter_map(jsonl::parse).collect();
+    for entry in crate::parsers::pi::active_messages(&entries) {
         let Some(msg) = entry.get("message").and_then(Value::as_object) else {
             continue;
         };
@@ -187,23 +223,28 @@ fn load_pi_events(path: &str) -> Result<Vec<TranscriptEvent>, ApiError> {
             .or_else(|| parse_json_timestamp(msg.get("timestamp")));
         let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
         match role {
-            "user" => {
-                if let Some(s) = msg.get("content").and_then(Value::as_str) {
-                    sink.push_text("user_message", ts, s.to_string());
-                } else if let Some(arr) = msg.get("content").and_then(Value::as_array) {
-                    for b in arr {
-                        if b.get("type").and_then(Value::as_str) == Some("text") {
-                            if let Some(t) = b.get("text").and_then(Value::as_str) {
-                                sink.push_text("user_message", ts, t.to_string());
-                            }
-                        }
-                    }
-                }
-            }
+            "user" => sink.push_text(
+                "user_message",
+                ts,
+                crate::parsers::pi::extract_content_text(msg.get("content")),
+            ),
             "assistant" => {
-                let mut had_any = false;
+                let mut had_text = false;
+                if let Some(text) = msg
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    sink.push_text("assistant_message", ts, text.to_owned());
+                    had_text = true;
+                }
                 if let Some(arr) = msg.get("content").and_then(Value::as_array) {
                     for b in arr {
+                        if let Some(text) = b.as_str().filter(|s| !s.trim().is_empty()) {
+                            sink.push_text("assistant_message", ts, text.to_owned());
+                            had_text = true;
+                            continue;
+                        }
                         let btype = b.get("type").and_then(Value::as_str).unwrap_or("");
                         match btype {
                             "thinking" => {
@@ -213,13 +254,12 @@ fn load_pi_events(path: &str) -> Result<Vec<TranscriptEvent>, ApiError> {
                                     .and_then(Value::as_str)
                                 {
                                     sink.push_text("thinking", ts, t.to_string());
-                                    had_any = true;
                                 }
                             }
                             "text" => {
                                 if let Some(t) = b.get("text").and_then(Value::as_str) {
                                     sink.push_text("assistant_message", ts, t.to_string());
-                                    had_any = true;
+                                    had_text |= !t.trim().is_empty();
                                 }
                             }
                             "toolCall" | "tool_use" => {
@@ -229,18 +269,15 @@ fn load_pi_events(path: &str) -> Result<Vec<TranscriptEvent>, ApiError> {
                                     .unwrap_or("tool")
                                     .to_string();
                                 let id = b.get("id").and_then(Value::as_str).map(str::to_string);
-                                let input = b
-                                    .get("arguments")
-                                    .or_else(|| b.get("input"))
-                                    .cloned();
+                                let input = b.get("arguments").or_else(|| b.get("input")).cloned();
                                 sink.push_tool_call(ts, id, name, input);
-                                had_any = true;
+                                had_text = true;
                             }
                             _ => {}
                         }
                     }
                 }
-                if !had_any {
+                if !had_text {
                     if let Some(err_txt) = msg
                         .get("errorMessage")
                         .and_then(Value::as_str)
@@ -272,7 +309,12 @@ fn load_claude_events(path: &str) -> Result<Vec<TranscriptEvent>, ApiError> {
     let bytes = std::fs::read(path)
         .map_err(|e| ApiError::not_found(format!("cannot read Claude history {path}: {e}")))?;
     let mut sink = Sink::new();
-    for line in jsonl::lines(&bytes, 0) {
+    append_claude_events(&bytes, &mut sink);
+    Ok(sink.events)
+}
+
+fn append_claude_events(bytes: &[u8], sink: &mut Sink) {
+    for line in jsonl::lines(bytes, 0) {
         let Some(entry) = jsonl::parse(line) else {
             continue;
         };
@@ -283,6 +325,14 @@ fn load_claude_events(path: &str) -> Result<Vec<TranscriptEvent>, ApiError> {
         }
         let ts = parse_json_timestamp(entry.get("timestamp"));
         let et = entry.get("type").and_then(Value::as_str).unwrap_or("");
+        if let Some(error) = crate::parsers::claude::system_error_text(&entry) {
+            sink.push_text("assistant_message", ts, error);
+            continue;
+        }
+        if let Some(text) = crate::parsers::claude::queued_command_text(&entry) {
+            sink.push_text("user_message", ts, text.to_owned());
+            continue;
+        }
         if et == "user" {
             if let Some(content) = entry.get("message").and_then(|m| m.get("content")) {
                 if let Some(s) = content.as_str() {
@@ -340,14 +390,18 @@ fn load_claude_events(path: &str) -> Result<Vec<TranscriptEvent>, ApiError> {
             }
         }
     }
-    Ok(sink.events)
 }
 
 fn load_codex_events(path: &str) -> Result<Vec<TranscriptEvent>, ApiError> {
     let bytes = std::fs::read(path)
         .map_err(|e| ApiError::not_found(format!("cannot read Codex history {path}: {e}")))?;
     let mut sink = Sink::new();
-    for line in jsonl::lines(&bytes, 0) {
+    append_codex_events(&bytes, &mut sink);
+    Ok(sink.events)
+}
+
+fn append_codex_events(bytes: &[u8], sink: &mut Sink) {
+    for line in jsonl::lines(bytes, 0) {
         let Some(entry) = jsonl::parse(line) else {
             continue;
         };
@@ -357,15 +411,34 @@ fn load_codex_events(path: &str) -> Result<Vec<TranscriptEvent>, ApiError> {
         let ts = parse_json_timestamp(entry.get("timestamp"));
         let et = entry.get("type").and_then(Value::as_str).unwrap_or("");
         let pt = payload.get("type").and_then(Value::as_str).unwrap_or("");
+        let text = crate::parsers::codex::user_message_text(&entry);
+        if !text.is_empty() {
+            sink.push_distinct_text("user_message", ts, text);
+            continue;
+        }
+        let text = crate::parsers::codex::assistant_message_text(&entry);
+        if !text.is_empty() {
+            sink.push_distinct_text("assistant_message", ts, text);
+            continue;
+        }
         match (et, pt) {
-            ("event_msg", "user_message") => {
-                if let Some(m) = payload.get("message").and_then(Value::as_str) {
-                    sink.push_text("user_message", ts, m.to_string());
+            ("event_msg", "task_complete") => {
+                if let Some(error) =
+                    crate::parsers::codex::task_complete_error_text(&entry["payload"])
+                {
+                    sink.push_text("assistant_message", ts, error);
+                } else if let Some(text) = payload.get("last_agent_message").and_then(Value::as_str)
+                {
+                    sink.push_distinct_text("assistant_message", ts, text.to_owned());
                 }
             }
-            ("event_msg", "agent_message") => {
-                if let Some(m) = payload.get("message").and_then(Value::as_str) {
-                    sink.push_text("assistant_message", ts, m.to_string());
+            ("event_msg", "error" | "turn_aborted") => {
+                if let Some(error) = payload
+                    .get("message")
+                    .or_else(|| payload.get("reason"))
+                    .and_then(Value::as_str)
+                {
+                    sink.push_text("assistant_message", ts, error.to_owned());
                 }
             }
             ("response_item", "reasoning") => {
@@ -403,66 +476,100 @@ fn load_codex_events(path: &str) -> Result<Vec<TranscriptEvent>, ApiError> {
             _ => {}
         }
     }
-    Ok(sink.events)
 }
 
 fn load_antigravity_events(path: &str) -> Result<Vec<TranscriptEvent>, ApiError> {
+    use crate::parsers::{antigravity as ag, antigravity_errors};
     let bytes = std::fs::read(path)
         .map_err(|e| ApiError::not_found(format!("cannot read Antigravity history {path}: {e}")))?;
     let mut sink = Sink::new();
-    for line in jsonl::lines(&bytes, 0) {
-        let Some(entry) = jsonl::parse(line) else {
-            continue;
-        };
+    let mut pending = std::collections::VecDeque::<(Option<i64>, String)>::new();
+    for (line, entry) in antigravity_errors::rows(Path::new(path), &bytes).enumerate() {
         let ts = parse_json_timestamp(entry.get("timestamp"))
             .or_else(|| parse_json_timestamp(entry.get("created_at")));
-        let kind = entry.get("type").and_then(Value::as_str).unwrap_or("");
+        let kind = entry["type"].as_str().unwrap_or("");
+        let status = entry["status"].as_str().unwrap_or("");
+        let step = entry["step_index"].as_i64();
         match kind {
-            "USER_INPUT" => {
-                if let Some(raw) = entry.get("content").and_then(Value::as_str) {
-                    if !(raw.contains("<SYSTEM_MESSAGE>") && !raw.contains("<USER_REQUEST>")) {
-                        let text = if let Some(s) = raw.find("<USER_REQUEST>") {
-                            let rest = &raw[s + "<USER_REQUEST>".len()..];
-                            rest.find("</USER_REQUEST>").map_or(rest, |e| &rest[..e])
-                        } else {
-                            raw
-                        };
-                        sink.push_text("user_message", ts, text.to_string());
-                    }
+            "USER_INPUT" if ag::is_human_user_row(&entry) => {
+                pending.clear();
+                if let Some(raw) = entry["content"].as_str() {
+                    sink.push_text("user_message", ts, ag::unwrap_user_request(raw));
                 }
             }
             "PLANNER_RESPONSE" => {
-                if let Some(thought) = entry.get("thought").and_then(Value::as_str) {
+                if let Some(thought) = entry["thinking"]
+                    .as_str()
+                    .or_else(|| entry["thought"].as_str())
+                {
                     sink.push_text("thinking", ts, thought.to_string());
                 }
-                if let Some(resp) = entry.get("response").and_then(Value::as_str) {
-                    sink.push_text("assistant_message", ts, resp.to_string());
+                let text = ag::extract_planner_text(&entry);
+                if !text.is_empty() {
+                    sink.push_distinct_text("assistant_message", ts, text);
+                } else if let Some(error) = ag::extract_error_text(&entry) {
+                    sink.push_text("assistant_message", ts, error);
                 }
-                if let Some(calls) = entry.get("tool_calls").and_then(Value::as_array) {
-                    for tc in calls {
-                        let name = tc
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("tool")
-                            .to_string();
-                        let id = tc.get("id").and_then(Value::as_str).map(str::to_string);
-                        let input = tc.get("args").or_else(|| tc.get("arguments")).cloned();
-                        sink.push_tool_call(ts, id, name, input);
+                if let Some(calls) = entry["tool_calls"].as_array() {
+                    for (index, call) in calls.iter().enumerate().filter(|(_, c)| c.is_object()) {
+                        let name = call["name"].as_str().unwrap_or("tool");
+                        let id = call["id"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("{line}-{index}"));
+                        let raw = call
+                            .get("args")
+                            .or_else(|| call.get("arguments"))
+                            .unwrap_or(&Value::Null);
+                        pending.push_back((
+                            step.and_then(|s| s.checked_add(index as i64 + 1)),
+                            id.clone(),
+                        ));
+                        sink.push_tool_call(ts, Some(id), name.into(), sqlite::tool_input(raw));
                     }
                 }
             }
-            "ERROR_MESSAGE" | "ERROR" => {
-                for key in ["error", "message", "content"] {
-                    if let Some(s) = entry.get(key).and_then(Value::as_str) {
-                        sink.push_text("assistant_message", ts, s.to_string());
-                        break;
-                    }
+            "ERROR_MESSAGE" | "ERROR" | "SYSTEM_MESSAGE" => {
+                if let Some(error) = ag::extract_error_text(&entry) {
+                    sink.push_text("assistant_message", ts, error);
+                }
+            }
+            "RUN_COMMAND" | "VIEW_FILE" | "LIST_DIRECTORY" | "CODE_ACTION" | "SEARCH_WEB"
+            | "GREP_SEARCH" | "GENERIC" => {
+                let id = pending
+                    .iter()
+                    .position(|(target, _)| target.is_some() && *target == step)
+                    .and_then(|index| pending.remove(index))
+                    .or_else(|| pending.pop_front())
+                    .map(|(_, id)| id);
+                let output = entry.get("content").or_else(|| entry.get("error")).cloned();
+                if id.is_some() || output.is_some() {
+                    let result = match status {
+                        "DONE" => Some("ok".into()),
+                        "ERROR" | "INVALID" => Some("error".into()),
+                        _ => None,
+                    };
+                    sink.push_tool_result(ts, id, result, output);
                 }
             }
             _ => {}
         }
     }
     Ok(sink.events)
+}
+
+pub(crate) fn append_jsonl_events(
+    runtime: &str,
+    bytes: &[u8],
+    previous: &[Value],
+) -> Vec<TranscriptEvent> {
+    let mut sink = Sink::after(previous);
+    match runtime {
+        "codex" => append_codex_events(bytes, &mut sink),
+        "claude" => append_claude_events(bytes, &mut sink),
+        _ => {}
+    }
+    sink.events
 }
 
 /// Load unified transcript events (`sesskit.transcript/v1`) for any runtime session.
@@ -472,8 +579,10 @@ pub fn load_events(session: &SessionInfo) -> Result<Vec<TranscriptEvent>, ApiErr
         "claude" => load_claude_events(&session.path),
         "codex" => load_codex_events(&session.path),
         "antigravity" => load_antigravity_events(&session.path),
+        "opencode" => sqlite::opencode_events(session),
+        "cursor" => sqlite::cursor_events(session),
         _ => {
-            // OpenCode / Cursor / Kimi fallback to plain-text conversation projection.
+            // Kimi retains its documented plain-text projection.
             let Some(parser) = parser_by_id(&session.source) else {
                 return Err(ApiError::not_found(format!(
                     "unregistered runtime: {}",
@@ -520,14 +629,6 @@ pub fn run_share(q: &ShareQuery) -> Result<serde_json::Value, ApiError> {
         home: q.home.clone(),
     };
     let session = resolve_ref(&q.session_ref, &opts)?;
-    let Some(parser) = parser_by_id(&session.source) else {
-        return Err(ApiError::not_found(format!(
-            "unregistered runtime: {}",
-            session.source
-        )));
-    };
-    // Surface missing/unreadable history as an error, matching Python build_share_payload.
-    let _ = parser.load_conversation(&session, false)?;
     let events = load_events(&session)?;
     let counts = count_events(&events);
     let event_count = events.len();
@@ -557,7 +658,7 @@ pub fn run_share(q: &ShareQuery) -> Result<serde_json::Value, ApiError> {
         return Ok(payload);
     };
 
-    assert_not_history_path(out_path, &[Path::new(&session.path)]).map_err(ApiError::usage)?;
+    assert_safe_output(out_path, &q.home, &[Path::new(&session.path)]).map_err(ApiError::usage)?;
     let env = ok(&payload);
     let written = atomic_write_json(out_path, &env, q.compact)
         .map_err(|e| ApiError::new("usage_error", e.to_string(), EXIT_USAGE))?;

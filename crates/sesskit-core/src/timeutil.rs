@@ -116,10 +116,22 @@ mod tests {
     #[test]
     fn parses_relative_and_unix_bounds() {
         let now = 1_700_000_000.0;
-        assert_eq!(parse_time_bound("7d", false, now).unwrap(), now - 7.0 * 86_400.0);
-        assert_eq!(parse_time_bound("24h", false, now).unwrap(), now - 24.0 * 3_600.0);
-        assert_eq!(parse_time_bound("30m", false, now).unwrap(), now - 30.0 * 60.0);
-        assert_eq!(parse_time_bound("1700000000", false, now).unwrap(), 1_700_000_000.0);
+        assert_eq!(
+            parse_time_bound("7d", false, now).unwrap(),
+            now - 7.0 * 86_400.0
+        );
+        assert_eq!(
+            parse_time_bound("24h", false, now).unwrap(),
+            now - 24.0 * 3_600.0
+        );
+        assert_eq!(
+            parse_time_bound("30m", false, now).unwrap(),
+            now - 30.0 * 60.0
+        );
+        assert_eq!(
+            parse_time_bound("1700000000", false, now).unwrap(),
+            1_700_000_000.0
+        );
         assert!(parse_time_bound("10s", false, now).is_err());
         assert!(parse_time_bound("bogus", false, now).is_err());
     }

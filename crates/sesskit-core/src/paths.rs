@@ -7,6 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
+use crate::parsers::{claude, codex, cursor, kimi, pi};
+
 /// Resolve symlinks when possible; fall back to an absolute path if the target does not exist yet.
 pub fn realpath_or_abs(path: &Path) -> PathBuf {
     if let Ok(canon) = fs::canonicalize(path) {
@@ -40,6 +42,62 @@ pub fn assert_not_history_path<P: AsRef<Path>>(
         }
     }
     Ok(())
+}
+
+/// Refuse output inside native history roots, including histories omitted by a scan.
+pub(crate) fn assert_safe_output<P: AsRef<Path>>(
+    output_path: &Path,
+    home: &Path,
+    selected: &[P],
+) -> Result<(), String> {
+    assert_not_history_path(output_path, selected)?;
+    let codex = codex::codex_home(home);
+    let mut roots = vec![
+        claude::projects_root(home),
+        codex.join("sessions"),
+        codex.join("archived_sessions"),
+        pi::sessions_root(home),
+        cursor::chats_root(home),
+    ];
+    roots.extend(
+        kimi::kimi_homes(home)
+            .into_iter()
+            .map(|p| p.join("sessions")),
+    );
+    roots.extend(
+        sesskit_stats::antigravity::ROOT_NAMES
+            .iter()
+            .map(|p| home.join(p)),
+    );
+    let parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = realpath_or_abs(parent);
+    let out = realpath_or_abs(output_path);
+    if roots
+        .iter()
+        .map(|p| realpath_or_abs(p))
+        .any(|root| out.starts_with(&root) || parent.starts_with(&root))
+    {
+        return Err(format!(
+            "refusing to write inside a native session history directory: {}",
+            output_path.display()
+        ));
+    }
+    let databases = sesskit_stats::opencode::db_paths(home);
+    let mut protected = Vec::new();
+    for path in databases {
+        for db in [realpath_or_abs(&path), path] {
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let mut sidecar = db.as_os_str().to_os_string();
+                sidecar.push(suffix);
+                protected.push(PathBuf::from(sidecar));
+            }
+            protected.push(db);
+        }
+    }
+    assert_not_history_path(output_path, &protected)
 }
 
 /// Write JSON via a same-directory temporary file, fsync, and atomic rename.

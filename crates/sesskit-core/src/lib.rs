@@ -7,6 +7,7 @@
 pub mod commands;
 pub mod describe;
 pub mod envelope;
+mod liveness;
 pub mod models;
 pub mod parsers;
 pub mod paths;

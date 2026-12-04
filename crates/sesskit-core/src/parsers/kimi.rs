@@ -19,7 +19,7 @@ use crate::timeutil::format_message_time;
 
 pub struct KimiParser;
 
-fn kimi_homes(home: &Path) -> Vec<PathBuf> {
+pub(crate) fn kimi_homes(home: &Path) -> Vec<PathBuf> {
     if let Some(explicit) = env_dir("KIMI_HOME") {
         return vec![explicit];
     }
@@ -57,7 +57,11 @@ fn load_workspace_map(home: &Path) -> HashMap<String, String> {
 fn extract_kimi_text_field(val: &Value) -> Option<String> {
     if let Some(s) = val.as_str() {
         let t = s.trim();
-        return if t.is_empty() { None } else { Some(t.to_string()) };
+        return if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        };
     }
     if let Some(arr) = val.as_array() {
         let mut parts = Vec::new();
@@ -197,14 +201,17 @@ fn parse_wire_file(
                     last_msg_type = Some("Error".to_string());
                     if let Some(err_txt) = entry
                         .get("error")
-                        .and_then(|e| e.as_str().or_else(|| e.get("message").and_then(Value::as_str)))
+                        .and_then(|e| {
+                            e.as_str()
+                                .or_else(|| e.get("message").and_then(Value::as_str))
+                        })
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
                         last_agent = err_txt.to_string();
                         last_agent_pos = pos;
                     }
-                } else {
+                } else if matches!(reason, "completed" | "complete" | "success" | "stop") {
                     last_msg_type = Some("TurnEnd".to_string());
                 }
                 continue;
@@ -341,18 +348,17 @@ impl RuntimeParser for KimiParser {
         let mut pending_assistant: Vec<String> = Vec::new();
         let mut pending_ts: Option<f64> = None;
 
-        let flush = |msgs: &mut Vec<ConversationMessage>,
-                     buf: &mut Vec<String>,
-                     ts: &mut Option<f64>| {
-            if !buf.is_empty() {
-                msgs.push(ConversationMessage {
-                    role: "assistant",
-                    text: buf.join("\n\n"),
-                    timestamp: ts.take(),
-                });
-                buf.clear();
-            }
-        };
+        let flush =
+            |msgs: &mut Vec<ConversationMessage>, buf: &mut Vec<String>, ts: &mut Option<f64>| {
+                if !buf.is_empty() {
+                    msgs.push(ConversationMessage {
+                        role: "assistant",
+                        text: buf.join("\n\n"),
+                        timestamp: ts.take(),
+                    });
+                    buf.clear();
+                }
+            };
 
         for line in jsonl::lines(&bytes, 0) {
             let Some(entry) = jsonl::parse(line) else {

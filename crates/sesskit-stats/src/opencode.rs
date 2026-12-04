@@ -7,8 +7,8 @@ use rayon::prelude::*;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
-use crate::session::{cwd_exclusion, Builder, Runtime, SessionStats, Window};
 use crate::jsonl::{self, Raw};
+use crate::session::{cwd_exclusion, Builder, Runtime, SessionStats, Window};
 use crate::usage::{int_of, Counter, Normalized, Observation, Scope};
 
 /// `<data>/opencode/opencode.db` with `<data>` = `XDG_DATA_HOME` or
@@ -24,10 +24,18 @@ pub fn db_paths(home: &Path) -> Vec<PathBuf> {
         .unwrap_or_else(|| home.join(".local").join("share"));
     let mut dirs = vec![base.join("opencode")];
     if let Ok(v) = std::env::var("OPENCODE_DATA_DIR") {
-        dirs.extend(v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from));
+        dirs.extend(
+            v.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+        );
     }
     let mut out: Vec<PathBuf> = Vec::new();
-    match std::env::var("OPENCODE_DB").ok().filter(|v| !v.trim().is_empty()) {
+    match std::env::var("OPENCODE_DB")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    {
         Some(v) if v == ":memory:" => {}
         Some(v) => {
             let p = PathBuf::from(&v);
@@ -35,11 +43,15 @@ pub fn db_paths(home: &Path) -> Vec<PathBuf> {
         }
         None => {
             for dir in &dirs {
-                let Ok(entries) = std::fs::read_dir(dir) else { continue };
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    continue;
+                };
                 for e in entries.flatten() {
                     let name = e.file_name();
                     let name = name.to_string_lossy();
-                    if name == "opencode.db" || (name.starts_with("opencode-") && name.ends_with(".db")) {
+                    if name == "opencode.db"
+                        || (name.starts_with("opencode-") && name.ends_with(".db"))
+                    {
                         out.push(e.path());
                     }
                 }
@@ -66,8 +78,18 @@ struct Row {
 /// top-level fields it needs (`tokens`, `cost`, `modelID`, `model.id`, ids).
 fn observe(row: &Row, ts: Option<f64>, out: &mut Vec<Observation>) {
     let data = row.data.as_bytes();
-    let [tokens, cost, model_id, model, id, message_id, message_id2] =
-        jsonl::top_level(data, [b"tokens", b"cost", b"modelID", b"model", b"id", b"message_id", b"messageId"]);
+    let [tokens, cost, model_id, model, id, message_id, message_id2] = jsonl::top_level(
+        data,
+        [
+            b"tokens",
+            b"cost",
+            b"modelID",
+            b"model",
+            b"id",
+            b"message_id",
+            b"messageId",
+        ],
+    );
     if !data.starts_with(b"{") && !data.trim_ascii_start().starts_with(b"{") {
         return; // not a JSON object row
     }
@@ -75,7 +97,10 @@ fn observe(row: &Row, ts: Option<f64>, out: &mut Vec<Observation>) {
         Some(Raw::Obj(t)) => serde_json::from_slice(t).ok(),
         _ => None,
     };
-    let cache = tokens.as_ref().and_then(|t| t.get("cache")).filter(|c| c.is_object());
+    let cache = tokens
+        .as_ref()
+        .and_then(|t| t.get("cache"))
+        .filter(|c| c.is_object());
     let input = tokens.as_ref().and_then(|t| int_of(t.get("input")));
     let output = tokens.as_ref().and_then(|t| int_of(t.get("output")));
     let reasoning = tokens.as_ref().and_then(|t| int_of(t.get("reasoning")));
@@ -84,7 +109,10 @@ fn observe(row: &Row, ts: Option<f64>, out: &mut Vec<Observation>) {
     // Python: bools are not costs; non-negative numbers are.
     let cost = match cost {
         Some(Raw::Lit(l)) if l != b"true" && l != b"false" && l != b"null" => {
-            std::str::from_utf8(l).ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| *v >= 0.0)
+            std::str::from_utf8(l)
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| *v >= 0.0)
         }
         _ => None,
     };
@@ -96,8 +124,12 @@ fn observe(row: &Row, ts: Option<f64>, out: &mut Vec<Observation>) {
             }
         }
     }
-    let model_name = model_name.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
-    if [input, output, cache_read, cache_write, reasoning].iter().all(Option::is_none)
+    let model_name = model_name
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty());
+    if [input, output, cache_read, cache_write, reasoning]
+        .iter()
+        .all(Option::is_none)
         && cost.is_none()
         && model_name.is_none()
     {
@@ -115,9 +147,16 @@ fn observe(row: &Row, ts: Option<f64>, out: &mut Vec<Observation>) {
     };
     let mid: Option<String> = match id {
         None => Some(row.id.clone()),
-        some => pick(some).or_else(|| pick(message_id)).or_else(|| pick(message_id2)).flatten(),
+        some => pick(some)
+            .or_else(|| pick(message_id))
+            .or_else(|| pick(message_id2))
+            .flatten(),
     };
-    let in_parts: Vec<i64> = [input, cache_read, cache_write].iter().flatten().copied().collect();
+    let in_parts: Vec<i64> = [input, cache_read, cache_write]
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
     let out_parts: Vec<i64> = [output, reasoning].iter().flatten().copied().collect();
     let input_total = (!in_parts.is_empty()).then(|| in_parts.iter().sum());
     let output_total = (!out_parts.is_empty()).then(|| out_parts.iter().sum());
@@ -126,7 +165,7 @@ fn observe(row: &Row, ts: Option<f64>, out: &mut Vec<Observation>) {
         _ => None,
     };
     out.push(Observation {
-        record: String::new(),
+        record: format!("message:{}", row.id),
         scope: Scope::Message,
         counter: Counter::Absolute,
         response_id: None,
@@ -153,18 +192,72 @@ fn observe(row: &Row, ts: Option<f64>, out: &mut Vec<Observation>) {
 
 fn table_set(conn: &Connection) -> rusqlite::Result<Vec<String>> {
     let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type='table'")?;
-    let names = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+    let names = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(names)
+}
+
+/// Read only one session's usage, without scanning other histories.
+pub fn read_observations(db: &Path, id: &str) -> Result<Vec<Observation>, rusqlite::Error> {
+    let conn = Connection::open_with_flags(
+        db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_millis(500))?;
+    let tables = table_set(&conn)?;
+    let tx = conn.unchecked_transaction()?;
+    let mut observations = Vec::new();
+    for (table, order) in [
+        ("message", "time_created,id"),
+        ("session_message", "seq,id"),
+    ] {
+        if !tables.iter().any(|t| t == table) {
+            continue;
+        }
+        let mut stmt = tx.prepare(&format!(
+            "SELECT id,time_created,data FROM {table} WHERE session_id=?1 ORDER BY {order}"
+        ))?;
+        let mut rows = stmt.query([id])?;
+        let mut seen = false;
+        while let Some(row) = rows.next()? {
+            seen = true;
+            let Some(data) = row.get::<_, Option<String>>(2)? else {
+                continue;
+            };
+            let item = Row {
+                session: String::new(),
+                id: row.get(0)?,
+                time_created: row.get(1)?,
+                data,
+                seq: None,
+                row_type: None,
+            };
+            observe(
+                &item,
+                item.time_created.map(|ms| ms as f64 / 1000.0),
+                &mut observations,
+            );
+        }
+        if seen {
+            return Ok(observations);
+        }
+    }
+    Ok(observations)
 }
 
 /// All listed (top-level, unarchived) sessions updated inside the window.
 pub fn read(db: &Path, window: &Window) -> Vec<SessionStats> {
-    let Ok(conn) = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-    else {
+    let Ok(conn) = Connection::open_with_flags(
+        db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
         return Vec::new();
     };
     let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
-    let Ok(tables) = table_set(&conn) else { return Vec::new() };
+    let Ok(tables) = table_set(&conn) else {
+        return Vec::new();
+    };
     let has = |t: &str| tables.iter().any(|n| n == t);
     let start_ms = (window.start * 1000.0) as i64;
     let tx = conn.unchecked_transaction().ok();
@@ -189,7 +282,9 @@ pub fn read(db: &Path, window: &Window) -> Vec<SessionStats> {
             "SELECT id, directory FROM session_v2 WHERE parent_id IS NULL AND time_archived IS NULL AND time_updated >= ?1"
         };
         if let Ok(mut stmt) = conn.prepare(sql) {
-            let mapped = stmt.query_map([start_ms], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)));
+            let mapped = stmt.query_map([start_ms], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            });
             if let Ok(rows) = mapped {
                 sessions.extend(rows.flatten().map(|(id, dir)| (id, dir, true)));
             }
@@ -208,9 +303,17 @@ pub fn read(db: &Path, window: &Window) -> Vec<SessionStats> {
 }
 
 /// Rows of one group of sessions on its own read-only connection.
-fn read_chunk(db: &Path, sessions: &[(String, Option<String>, bool)], since: i64, window: &Window) -> Vec<SessionStats> {
+fn read_chunk(
+    db: &Path,
+    sessions: &[(String, Option<String>, bool)],
+    since: i64,
+    window: &Window,
+) -> Vec<SessionStats> {
     let mut rows: Vec<Row> = Vec::new();
-    if let Ok(conn) = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX) {
+    if let Ok(conn) = Connection::open_with_flags(
+        db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
         let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
         // Memory-map the database: large message rows live on overflow pages,
         // which plain reads copy page by page through system calls.
@@ -221,9 +324,13 @@ fn read_chunk(db: &Path, sessions: &[(String, Option<String>, bool)], since: i64
             }
             let marks = vec!["?"; ids.len()].join(",");
             let sql = sql.replace("{ids}", &marks);
-            let Ok(mut stmt) = conn.prepare(&sql) else { return };
-            let mut params: Vec<rusqlite::types::Value> =
-                ids.iter().map(|s| rusqlite::types::Value::Text((*s).clone())).collect();
+            let Ok(mut stmt) = conn.prepare(&sql) else {
+                return;
+            };
+            let mut params: Vec<rusqlite::types::Value> = ids
+                .iter()
+                .map(|s| rusqlite::types::Value::Text((*s).clone()))
+                .collect();
             params.push(rusqlite::types::Value::Integer(since));
             let mapped = stmt.query_map(rusqlite::params_from_iter(params), |r| {
                 Ok(Row {
@@ -278,7 +385,9 @@ fn read_chunk(db: &Path, sessions: &[(String, Option<String>, bool)], since: i64
                     if let Some(t) = ts {
                         b.activity.push(t);
                     }
-                    if window.full && *is_v2 && row.row_type.as_deref() == Some("assistant")
+                    if window.full
+                        && *is_v2
+                        && row.row_type.as_deref() == Some("assistant")
                         && crate::opencode_list::is_valid_assistant_raw(&row.data)
                     {
                         loops += 1;

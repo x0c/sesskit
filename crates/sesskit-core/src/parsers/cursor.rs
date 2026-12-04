@@ -17,11 +17,11 @@ use crate::timeutil::format_message_time;
 
 pub struct CursorParser;
 
-fn chats_root(home: &Path) -> PathBuf {
+pub(crate) fn chats_root(home: &Path) -> PathBuf {
     env_dir("CURSOR_CHATS_DIR").unwrap_or_else(|| home.join(".cursor").join("chats"))
 }
 
-fn connect_ro(path: &Path) -> Result<Connection, String> {
+pub(crate) fn connect_ro(path: &Path) -> Result<Connection, String> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -31,7 +31,7 @@ fn connect_ro(path: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
-fn extract_blob_text(obj: &Value, expected_role: &str) -> Option<String> {
+pub(crate) fn extract_blob_text(obj: &Value, expected_role: &str) -> Option<String> {
     if obj.get("role").and_then(Value::as_str) != Some(expected_role) {
         return None;
     }
@@ -64,171 +64,146 @@ fn extract_blob_text(obj: &Value, expected_role: &str) -> Option<String> {
     None
 }
 
-fn read_meta_hex_json(conn: &Connection) -> Option<Value> {
-    let raw: String = conn
-        .query_row("SELECT value FROM meta WHERE key = '0' LIMIT 1", [], |r| {
-            r.get(0)
-        })
-        .ok()?;
-    if raw.starts_with('{') {
-        return serde_json::from_str(&raw).ok();
-    }
-    // Cursor stores meta['0'] as hex-encoded UTF-8 JSON.
-    let bytes = hex_decode(&raw)?;
-    serde_json::from_slice(&bytes).ok()
-}
-
-fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    let clean = s.trim();
-    if !clean.len().is_multiple_of(2) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(clean.len() / 2);
-    let bytes = clean.as_bytes();
-    for i in (0..bytes.len()).step_by(2) {
-        let hi = (bytes[i] as char).to_digit(16)?;
-        let lo = (bytes[i + 1] as char).to_digit(16)?;
-        out.push(((hi << 4) | lo) as u8);
-    }
-    Some(out)
-}
-
 fn read_meta_json_file(chat_dir: &Path) -> Option<Value> {
     let raw = std::fs::read_to_string(chat_dir.join("meta.json")).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
-fn parse_store(
-    store_path: &Path,
-    file_mtime: f64,
-    size_bytes: u64,
-    opts: &ScanOptions,
-) -> Option<SessionInfo> {
-    let conn = connect_ro(store_path).ok()?;
-    let db_meta = read_meta_hex_json(&conn);
-    let chat_dir = store_path.parent()?;
-    let file_meta = read_meta_json_file(chat_dir);
-    let dir_id = chat_dir.file_name()?.to_str()?.to_string();
+pub(crate) fn history_paths(path: &Path) -> (PathBuf, PathBuf) {
+    if path.is_dir() {
+        (path.to_path_buf(), path.join("store.db"))
+    } else {
+        (
+            path.parent().unwrap_or(Path::new(".")).to_path_buf(),
+            path.to_path_buf(),
+        )
+    }
+}
 
-    let session_id = db_meta
-        .as_ref()
-        .and_then(|m| m.get("agentId").and_then(Value::as_str))
+pub(crate) fn prompt_history(dir: &Path) -> Vec<String> {
+    std::fs::read(dir.join("prompt_history.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or(dir_id);
-    let native_title = file_meta
-        .as_ref()
-        .and_then(|m| m.get("title").and_then(Value::as_str))
-        .or_else(|| db_meta.as_ref().and_then(|m| m.get("name").and_then(Value::as_str)))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let cwd = file_meta
-        .as_ref()
-        .and_then(|m| m.get("cwd").and_then(Value::as_str))
-        .or_else(|| {
-            db_meta.as_ref().and_then(|m| {
-                m.get("workspacePath")
-                    .or_else(|| m.get("cwd"))
-                    .and_then(Value::as_str)
-            })
-        })
-        .unwrap_or("")
-        .to_string();
+        .collect()
+}
+
+fn parse_chat(dir: &Path, opts: &ScanOptions) -> Option<SessionInfo> {
+    let meta = read_meta_json_file(dir)?;
+    if meta["hasConversation"].as_bool() == Some(false)
+        || meta["isSubagent"].as_bool() == Some(true)
+    {
+        return None;
+    }
+    let id = dir.file_name()?.to_str()?.to_owned();
+    let cwd = meta["cwd"].as_str().unwrap_or("").trim().to_owned();
     if !opts.include_missing_cwd && !cwd_exists(&cwd) {
         return None;
     }
-
-    let mut stmt = conn
-        .prepare("SELECT data FROM blobs WHERE substr(data, 1, 1) = X'7B' ORDER BY rowid")
-        .ok()?;
-    let rows = stmt
-        .query_map([], |r| r.get::<_, Vec<u8>>(0))
-        .ok()?;
-
-    let mut first_user = String::new();
-    let mut last_user = String::new();
-    let mut last_agent = String::new();
-    let mut last_user_pos: isize = -1;
-    let mut last_agent_pos: isize = -1;
-    let mut last_role: Option<&str> = None;
-
-    for (idx, raw) in rows.flatten().enumerate() {
-        let Ok(obj) = serde_json::from_slice::<Value>(&raw) else {
-            continue;
-        };
-        let pos = idx as isize;
-        if let Some(u) = extract_blob_text(&obj, "user") {
-            if first_user.is_empty() {
-                first_user = u.clone();
-            }
-            last_user = u;
-            last_user_pos = pos;
-            last_role = Some("user");
-        } else if let Some(a) = extract_blob_text(&obj, "assistant") {
-            last_agent = a;
-            last_agent_pos = pos;
-            last_role = Some("assistant");
+    let prompts = prompt_history(dir);
+    let first = prompts.last().map(String::as_str).unwrap_or("");
+    let last = prompts.first().map(String::as_str).unwrap_or("");
+    let native_title = meta["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let store = dir.join("store.db");
+    if first.is_empty() && native_title.is_none() {
+        let conn = connect_ro(&store).ok()?;
+        let has_rows: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM blobs WHERE substr(data,1,1)=X'7B')",
+                [],
+                |row| row.get(0),
+            )
+            .ok()?;
+        if !has_rows {
+            return None;
         }
     }
-
-    if first_user.is_empty() {
-        return None;
-    }
-
-    let last_msg_role = if last_user_pos > last_agent_pos {
-        Some("user".to_string())
-    } else if last_agent_pos > last_user_pos {
-        Some("assistant".to_string())
-    } else {
-        None
+    let (file_mtime, meta_bytes) = file_mtime_and_size(&dir.join("meta.json"))?;
+    let size_bytes = meta_bytes + std::fs::metadata(&store).map(|m| m.len()).unwrap_or(0);
+    let event_time = meta["updatedAtMs"]
+        .as_f64()
+        .or_else(|| meta["createdAtMs"].as_f64())
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .map(|t| t / 1000.0);
+    let (mtime, time_source) = effective_session_time(file_mtime, event_time);
+    let status_tag = match (last.is_empty(), native_title.is_some()) {
+        (false, true) => crate::models::STATUS_DONE,
+        (false, false) => STATUS_PENDING,
+        _ => STATUS_NONE,
     };
-
-    let status_tag = if last_role == Some("user") {
-        STATUS_PENDING
+    let path = if store.is_file() {
+        store
     } else {
-        STATUS_NONE
+        dir.to_path_buf()
     };
-    let meta_event_time = file_meta
-        .as_ref()
-        .and_then(|m| m.get("updatedAtMs").and_then(Value::as_f64))
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .map(|ms| if ms > 1e12 { ms / 1000.0 } else { ms });
-    let (mtime, time_source) = effective_session_time(file_mtime, meta_event_time);
-    let short_id: String = session_id.chars().take(8).collect();
-    let fallback_title: String = native_title
-        .as_deref()
-        .unwrap_or(&first_user)
-        .chars()
-        .take(60)
-        .collect();
-    let loop_count = sesskit_stats::loops::cursor_from_store(store_path).ok().flatten();
-
     Some(SessionInfo {
-        source: "cursor".to_string(),
-        id: session_id,
-        short_id,
+        source: "cursor".into(),
+        short_id: id.chars().take(8).collect(),
+        id,
         cwd_display: display_cwd(&cwd, &opts.home),
         cwd,
         mtime,
         display_time: format_message_time(mtime),
-        time_source: time_source.to_string(),
-        event_time: meta_event_time,
+        time_source: time_source.into(),
+        event_time,
         file_mtime,
         size_bytes,
         size_kb: size_bytes as f64 / 1024.0,
+        fallback_title: native_title
+            .as_deref()
+            .unwrap_or(first)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(60)
+            .collect(),
         native_title,
-        fallback_title,
-        status_tag: status_tag.to_string(),
+        status_tag: status_tag.into(),
         live: false,
         pid: None,
-        first_user_msg: clip_chars(&first_user, EXCERPT_LIMIT),
-        last_user_msg: clip_chars(&last_user, EXCERPT_LIMIT),
-        last_agent_msg: clip_chars(&last_agent, EXCERPT_LIMIT),
-        last_msg_role,
-        path: store_path.to_string_lossy().to_string(),
-        loop_count,
+        first_user_msg: clip_chars(first, EXCERPT_LIMIT),
+        last_user_msg: clip_chars(last, EXCERPT_LIMIT),
+        last_agent_msg: String::new(),
+        last_msg_role: (!last.is_empty()).then(|| "user".into()),
+        path: path.to_string_lossy().into_owned(),
+        loop_count: None,
     })
+}
+
+fn load_store(path: &Path) -> Result<Vec<ConversationMessage>, String> {
+    let conn = connect_ro(path)?;
+    let mut stmt = conn
+        .prepare("SELECT data FROM blobs WHERE substr(data,1,1)=X'7B' ORDER BY rowid")
+        .map_err(|e| e.to_string())?;
+    let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+    let mut messages = Vec::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let raw = row.get_ref(0).map_err(|e| e.to_string())?;
+        let Ok(bytes) = raw.as_blob() else {
+            continue;
+        };
+        let Ok(obj) = serde_json::from_slice::<Value>(bytes) else {
+            continue;
+        };
+        for role in ["user", "assistant"] {
+            if let Some(text) = extract_blob_text(&obj, role) {
+                messages.push(ConversationMessage {
+                    role,
+                    text,
+                    timestamp: None,
+                });
+            }
+        }
+    }
+    Ok(messages)
 }
 
 impl RuntimeParser for CursorParser {
@@ -238,34 +213,29 @@ impl RuntimeParser for CursorParser {
 
     fn scan_sessions(&self, opts: &ScanOptions) -> Result<Vec<SessionInfo>, String> {
         let root = chats_root(&opts.home);
-        let mut stores: Vec<(PathBuf, f64, u64)> = Vec::new();
-        if let Ok(workspaces) = std::fs::read_dir(&root) {
-            for ws in workspaces.flatten() {
-                if !ws.file_type().is_ok_and(|t| t.is_dir()) {
+        let mut sessions = Vec::new();
+        if let Ok(workspaces) = std::fs::read_dir(root) {
+            for workspace in workspaces.flatten() {
+                if !workspace.file_type().is_ok_and(|t| t.is_dir()) {
                     continue;
                 }
-                if let Ok(chats) = std::fs::read_dir(ws.path()) {
-                    for chat in chats.flatten() {
-                        let db = chat.path().join("store.db");
-                        if db.is_file() {
-                            if let Some((mtime, size)) = file_mtime_and_size(&db) {
-                                stores.push((db, mtime, size));
-                            }
-                        }
-                    }
+                if let Ok(chats) = std::fs::read_dir(workspace.path()) {
+                    sessions.extend(
+                        chats
+                            .flatten()
+                            .filter_map(|chat| parse_chat(&chat.path(), opts)),
+                    );
                 }
             }
         }
-        stores.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let scan_cap = opts.limit.saturating_mul(4).max(40);
-        let candidates = &stores[..stores.len().min(scan_cap)];
-
-        let mut sessions: Vec<SessionInfo> = candidates
-            .par_iter()
-            .filter_map(|(p, mtime, size)| parse_store(p, *mtime, *size, opts))
-            .collect();
         sessions.sort_by(|a, b| b.mtime.total_cmp(&a.mtime));
         sessions.truncate(opts.limit);
+        sessions.par_iter_mut().for_each(|session| {
+            let (_, path) = history_paths(Path::new(&session.path));
+            session.loop_count = sesskit_stats::loops::cursor_from_store(&path)
+                .ok()
+                .flatten();
+        });
         Ok(sessions)
     }
 
@@ -274,44 +244,23 @@ impl RuntimeParser for CursorParser {
         session: &SessionInfo,
         _include_errors: bool,
     ) -> Result<Vec<ConversationMessage>, ApiError> {
-        let path = Path::new(&session.path);
-        let store_path = if path.is_dir() {
-            path.join("store.db")
-        } else {
-            path.to_path_buf()
-        };
-        let conn = connect_ro(&store_path).map_err(|e| {
-            ApiError::not_found(format!(
-                "cannot open Cursor store {}: {e}",
-                store_path.display()
-            ))
-        })?;
-        let mut stmt = conn
-            .prepare("SELECT data FROM blobs WHERE substr(data, 1, 1) = X'7B' ORDER BY rowid")
-            .map_err(|e| ApiError::not_found(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, Vec<u8>>(0))
-            .map_err(|e| ApiError::not_found(e.to_string()))?;
-
-        let mut messages = Vec::new();
-        for raw in rows.flatten() {
-            let Ok(obj) = serde_json::from_slice::<Value>(&raw) else {
-                continue;
-            };
-            if let Some(u) = extract_blob_text(&obj, "user") {
-                messages.push(ConversationMessage {
-                    role: "user",
-                    text: u,
-                    timestamp: None,
-                });
-            } else if let Some(a) = extract_blob_text(&obj, "assistant") {
-                messages.push(ConversationMessage {
-                    role: "assistant",
-                    text: a,
-                    timestamp: None,
-                });
-            }
+        let (dir, store) = history_paths(Path::new(&session.path));
+        let loaded = load_store(&store);
+        if loaded.as_ref().is_ok_and(|messages| !messages.is_empty()) {
+            return loaded.map_err(ApiError::not_found);
         }
-        Ok(messages)
+        let prompts = prompt_history(&dir);
+        if !prompts.is_empty() {
+            return Ok(prompts
+                .into_iter()
+                .rev()
+                .map(|text| ConversationMessage {
+                    role: "user",
+                    text,
+                    timestamp: None,
+                })
+                .collect());
+        }
+        loaded.map_err(ApiError::not_found)
     }
 }

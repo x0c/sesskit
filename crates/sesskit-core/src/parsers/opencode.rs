@@ -17,7 +17,7 @@ use crate::timeutil::format_message_time;
 
 pub struct OpenCodeParser;
 
-fn connect_ro(path: &Path) -> Result<Connection, String> {
+pub(crate) fn connect_ro(path: &Path) -> Result<Connection, String> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -27,7 +27,7 @@ fn connect_ro(path: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
-fn table_exists(conn: &Connection, name: &str) -> bool {
+pub(crate) fn table_exists(conn: &Connection, name: &str) -> bool {
     conn.query_row(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1",
         [name],
@@ -36,7 +36,7 @@ fn table_exists(conn: &Connection, name: &str) -> bool {
     .is_ok()
 }
 
-fn error_text_from_value(val: &Value) -> Option<String> {
+pub(crate) fn error_text_from_value(val: &Value) -> Option<String> {
     let err = val.get("error")?;
     if err.is_null() {
         return None;
@@ -67,7 +67,7 @@ fn error_text_from_value(val: &Value) -> Option<String> {
     None
 }
 
-fn extract_v2_text(data: &Value) -> String {
+pub(crate) fn extract_v2_text(data: &Value) -> String {
     if let Some(s) = data.get("text").and_then(Value::as_str) {
         let trimmed = s.trim();
         if !trimmed.is_empty() {
@@ -114,37 +114,37 @@ fn scan_v2_db(
     db_path: &Path,
     conn: &Connection,
     opts: &ScanOptions,
+    exact: Option<&str>,
 ) -> Result<Vec<SessionInfo>, String> {
     if !table_exists(conn, "session_v2") || !table_exists(conn, "session_message") {
         return Ok(Vec::new());
     }
-    let scan_cap = (opts.limit.saturating_mul(4).max(40)) as i64;
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, title, directory, time_updated, parent_id \
-             FROM session_v2 \
-             WHERE (parent_id IS NULL OR parent_id = '') \
-             ORDER BY time_updated DESC LIMIT ?1",
-        )
-        .map_err(|e| e.to_string())?;
-
+    let (sql, param) = if let Some(id) = exact {
+        ("SELECT id, title, directory, time_updated, parent_id FROM session_v2 WHERE id=?1 AND (parent_id IS NULL OR parent_id='')",
+         rusqlite::types::Value::Text(id.to_owned()))
+    } else {
+        ("SELECT id, title, directory, time_updated, parent_id FROM session_v2 WHERE (parent_id IS NULL OR parent_id='') ORDER BY time_updated DESC LIMIT ?1",
+         rusqlite::types::Value::Integer(opts.limit.saturating_mul(4).max(40).min(i64::MAX as usize) as i64))
+    };
+    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
     struct MetaRow {
         id: String,
         title: Option<String>,
         cwd: String,
         time_updated: f64,
     }
-
     let mut metas: Vec<MetaRow> = Vec::new();
     let rows = stmt
-        .query_map([scan_cap], |row| {
+        .query_map([param], |row| {
             let id: String = row.get(0)?;
             let title: Option<String> = row.get(1)?;
             let cwd: Option<String> = row.get(2)?;
             let time_updated: i64 = row.get::<_, Option<i64>>(3)?.unwrap_or(0);
             Ok(MetaRow {
                 id,
-                title: title.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                title: title
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
                 cwd: cwd.unwrap_or_default(),
                 time_updated: if time_updated > 1_000_000_000_000 {
                     time_updated as f64 / 1000.0
@@ -186,18 +186,24 @@ fn scan_v2_db(
         let mut size_bytes: u64 = 0;
         let mut loop_count: u64 = 0;
 
-        let Ok(mrows) = msg_stmt.query_map([&meta.id], |r| {
-            Ok((
-                r.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                r.get::<_, Option<i64>>(2)?,
-            ))
-        }) else {
-            continue;
-        };
-
-        for (idx, item) in mrows.flatten().enumerate() {
-            let (row_type, raw_data, tc) = item;
+        let mut idle_failed = false;
+        let mut mrows = msg_stmt.query([&meta.id]).map_err(|e| e.to_string())?;
+        let mut idx = 0usize;
+        while let Some(row) = mrows.next().map_err(|e| e.to_string())? {
+            idx += 1;
+            let row_type = row
+                .get_ref(0)
+                .ok()
+                .and_then(|v| v.as_str().ok())
+                .unwrap_or("");
+            let raw = row.get_ref(1).map_err(|e| e.to_string())?;
+            let raw_data = match raw {
+                rusqlite::types::ValueRef::Text(data) | rusqlite::types::ValueRef::Blob(data) => {
+                    data
+                }
+                _ => continue,
+            };
+            let tc = row.get::<_, Option<i64>>(2).map_err(|e| e.to_string())?;
             size_bytes += raw_data.len() as u64;
             if let Some(t) = tc {
                 let ts = if t > 1_000_000_000_000 {
@@ -209,16 +215,19 @@ fn scan_v2_db(
                     event_time = Some(event_time.map_or(ts, |c| c.max(ts)));
                 }
             }
-            let Ok(data) = serde_json::from_str::<Value>(&raw_data) else {
+            let Some(data) = sesskit_stats::projection::listing_value(raw_data, "opencode_list")
+            else {
                 continue;
             };
             let pos = idx as isize;
-            let role = data
-                .get("role")
-                .and_then(Value::as_str)
-                .unwrap_or(row_type.as_str());
+            let role = data.get("role").and_then(Value::as_str).unwrap_or(row_type);
 
+            if row_type == "idle" && data["outcome"].as_str() == Some("failed") {
+                idle_failed = true;
+            }
             if role == "user" || row_type == "user" {
+                idle_failed = false;
+                last_finish = None;
                 let text = extract_v2_text(&data);
                 if !text.is_empty() {
                     if first_user.is_empty() {
@@ -230,7 +239,9 @@ fn scan_v2_db(
                     last_had_error = false;
                 }
             } else if role == "assistant" || row_type == "assistant" {
-                loop_count += 1;
+                idle_failed = false;
+                loop_count +=
+                    u64::from(sesskit_stats::opencode_list::is_valid_assistant_loop(&data));
                 let text = extract_v2_text(&data);
                 let err_txt = error_text_from_value(&data);
                 let finish = data
@@ -247,7 +258,7 @@ fn scan_v2_db(
                 }
                 last_role = Some("assistant");
                 last_finish = finish;
-                last_had_error = err_txt.is_some();
+                last_had_error = sesskit_stats::opencode_list::json_truthy(data.get("error"));
             }
         }
 
@@ -256,8 +267,10 @@ fn scan_v2_db(
         }
 
         let status_tag = if last_had_error
-            || matches!(last_finish.as_deref(), Some("error" | "aborted" | "cancelled"))
-        {
+            || matches!(
+                last_finish.as_deref(),
+                Some("error" | "aborted" | "cancelled")
+            ) {
             STATUS_ABORTED
         } else if last_role == Some("user") {
             STATUS_PENDING
@@ -267,6 +280,12 @@ fn scan_v2_db(
             STATUS_DONE
         } else {
             STATUS_NONE
+        };
+
+        let status_tag = if status_tag != STATUS_DONE && idle_failed {
+            STATUS_ABORTED
+        } else {
+            status_tag
         };
 
         let last_msg_role = if last_user_pos > last_agent_pos {
@@ -320,24 +339,24 @@ fn scan_v1_db(
     db_path: &Path,
     conn: &Connection,
     opts: &ScanOptions,
+    exact: Option<&str>,
 ) -> Result<Vec<SessionInfo>, String> {
     if !table_exists(conn, "session") || !table_exists(conn, "message") {
         return Ok(Vec::new());
     }
-    let scan_cap = (opts.limit.saturating_mul(4).max(40)) as i64;
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, title, directory, time_updated \
-             FROM session \
-             WHERE (parent_id IS NULL OR parent_id = '') \
-             ORDER BY time_updated DESC LIMIT ?1",
-        )
-        .map_err(|e| e.to_string())?;
+    let (sql, param) = if let Some(id) = exact {
+        ("SELECT id, title, directory, time_updated FROM session WHERE id=?1 AND (parent_id IS NULL OR parent_id='')",
+         rusqlite::types::Value::Text(id.to_owned()))
+    } else {
+        ("SELECT id, title, directory, time_updated FROM session WHERE (parent_id IS NULL OR parent_id='') ORDER BY time_updated DESC LIMIT ?1",
+         rusqlite::types::Value::Integer(opts.limit.saturating_mul(4).max(40).min(i64::MAX as usize) as i64))
+    };
+    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
 
     let mut sessions = Vec::new();
     let has_part = table_exists(conn, "part");
     let rows = stmt
-        .query_map([scan_cap], |row| {
+        .query_map([param], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, Option<String>>(1)?,
@@ -463,8 +482,10 @@ fn scan_v1_db(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let status_tag = if last_had_error
-            || matches!(last_finish.as_deref(), Some("error" | "aborted" | "cancelled"))
-        {
+            || matches!(
+                last_finish.as_deref(),
+                Some("error" | "aborted" | "cancelled")
+            ) {
             STATUS_ABORTED
         } else if last_role == Some("user") {
             STATUS_PENDING
@@ -532,12 +553,12 @@ impl RuntimeParser for OpenCodeParser {
             let Ok(conn) = connect_ro(&db) else {
                 continue;
             };
-            if let Ok(v2) = scan_v2_db(&db, &conn, opts) {
+            if let Ok(v2) = scan_v2_db(&db, &conn, opts, None) {
                 for s in v2 {
                     by_id.entry(s.id.clone()).or_insert(s);
                 }
             }
-            if let Ok(v1) = scan_v1_db(&db, &conn, opts) {
+            if let Ok(v1) = scan_v1_db(&db, &conn, opts, None) {
                 for s in v1 {
                     by_id.entry(s.id.clone()).or_insert(s);
                 }
@@ -547,6 +568,26 @@ impl RuntimeParser for OpenCodeParser {
         sessions.sort_by(|a, b| b.mtime.total_cmp(&a.mtime));
         sessions.truncate(opts.limit);
         Ok(sessions)
+    }
+
+    fn find_exact(&self, id: &str, opts: &ScanOptions) -> Option<SessionInfo> {
+        for db in sesskit_stats::opencode::db_paths(&opts.home) {
+            let Ok(conn) = connect_ro(&db) else {
+                continue;
+            };
+            if let Some(session) = scan_v2_db(&db, &conn, opts, Some(id))
+                .ok()
+                .and_then(|rows| rows.into_iter().next())
+                .or_else(|| {
+                    scan_v1_db(&db, &conn, opts, Some(id))
+                        .ok()
+                        .and_then(|rows| rows.into_iter().next())
+                })
+            {
+                return Some(session);
+            }
+        }
+        None
     }
 
     fn load_conversation(
@@ -665,7 +706,7 @@ impl RuntimeParser for OpenCodeParser {
                     }
                 }
                 let mut text = texts.join("\n\n");
-                if text.is_empty() && role_static == "assistant" {
+                if text.is_empty() && role_static == "assistant" && include_errors {
                     if let Some(et) = error_text_from_value(&msg) {
                         text = et;
                     }

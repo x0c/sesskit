@@ -424,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "sesskit-cli"
-version = "0.3.19"
+version = "0.3.20"
 dependencies = [
  "clap",
  "serde_json",
@@ -434,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "sesskit-core"
-version = "0.3.19"
+version = "0.3.20"
 dependencies = [
  "rayon",
  "rusqlite",

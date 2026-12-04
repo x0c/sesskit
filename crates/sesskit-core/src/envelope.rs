@@ -21,11 +21,7 @@ pub struct ApiError {
 }
 
 impl ApiError {
-    pub fn new(
-        code: impl Into<String>,
-        message: impl Into<String>,
-        exit_code: i32,
-    ) -> Self {
+    pub fn new(code: impl Into<String>, message: impl Into<String>, exit_code: i32) -> Self {
         Self {
             code: code.into(),
             message: message.into(),
@@ -48,7 +44,10 @@ impl ApiError {
         self
     }
 
-    pub fn with_next_commands(mut self, commands: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    pub fn with_next_commands(
+        mut self,
+        commands: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
         self.next_commands = commands.into_iter().map(Into::into).collect();
         self
     }

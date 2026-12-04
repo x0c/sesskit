@@ -4,7 +4,7 @@
 
 Parse and export local **Claude Code**, **Codex CLI**, **Cursor**, **OpenCode**, **Kimi Code**, **Pi**, and **Antigravity** agent session files from disk into one JSON schema.
 
-This is a **Python library and JSON CLI** — not a TUI, not a session manager. Other tools integrate by shelling out to `sesskit` or by validating against the published JSON Schema.
+SessKit reads local history through a JSON CLI. The source tree builds a standalone **Rust CLI and library**. The latest published release, **v0.3.19**, still uses the Python library and CLI described below. Confirm the version before upgrading an integration; see the [native cutover status](docs/RUST_CORE_MIGRATION_DESIGN.md#cutover-repair-and-acceptance).
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
@@ -27,12 +27,20 @@ JSONL protocol and observation budgets. Available in v0.2.25 and later.
 
 ## Install
 
-SessKit is not on PyPI yet. Install the fixed-release wheel in your project's virtual environment.
+For the **published Python version**, install the fixed-release wheel in your project's virtual environment. SessKit is not on PyPI.
+
+To test the **Rust source build** on your local machine with Cargo installed:
+
+```bash
+cargo install --locked --git https://github.com/x0c/sesskit --branch main sesskit-cli
+```
+
+The remaining installation and Python API instructions describe the published wheel.
 
 Requires **Python 3.10+**. Supported platforms: **macOS and Linux** (agents store history under `~`). Not claimed on Windows.
 
 ```bash
-python -m pip install --no-index --find-links "https://github.com/x0c/sesskit/releases/expanded_assets/v0.3.17" sesskit
+python -m pip install --no-index --find-links "https://github.com/x0c/sesskit/releases/expanded_assets/v0.3.19" sesskit
 python -m sesskit describe
 ```
 
@@ -78,7 +86,7 @@ unverified.
 Snapshot commands print one JSON envelope:
 
 ```json
-{"ok": true, "data": {...}, "error": null, "meta": {"version": 1, "tool_version": "0.3.17"}}
+{"ok": true, "data": {...}, "error": null, "meta": {"version": 1, "tool_version": "0.3.19"}}
 ```
 
 ## Python API

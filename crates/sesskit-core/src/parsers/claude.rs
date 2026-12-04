@@ -18,7 +18,7 @@ use crate::timeutil::format_message_time;
 
 pub struct ClaudeParser;
 
-fn projects_root(home: &Path) -> PathBuf {
+pub(crate) fn projects_root(home: &Path) -> PathBuf {
     env_dir("CLAUDE_CONFIG_DIR")
         .unwrap_or_else(|| home.join(".claude"))
         .join("projects")
@@ -85,14 +85,41 @@ fn extract_text(content: Option<&Value>) -> String {
             return cmd;
         }
     }
-    if trimmed.starts_with("<local-command-stdout>") || trimmed.starts_with("<local-command-caveat>")
+    if trimmed.starts_with("<local-command-stdout>")
+        || trimmed.starts_with("<local-command-caveat>")
     {
         return String::new();
     }
     trimmed.to_string()
 }
 
-fn system_error_text(entry: &Value) -> Option<String> {
+pub(crate) fn queued_command_text(entry: &Value) -> Option<&str> {
+    if entry["type"].as_str() != Some("attachment")
+        || entry["isMeta"].as_bool() == Some(true)
+        || entry["isSidechain"].as_bool() == Some(true)
+    {
+        return None;
+    }
+    let a = &entry["attachment"];
+    if a["type"].as_str() != Some("queued_command")
+        || !(matches!(a["origin"]["kind"].as_str(), Some("human" | "user"))
+            || a["humanTurn"].as_bool() == Some(true))
+    {
+        return None;
+    }
+    let text = a["prompt"].as_str()?.trim();
+    (!text.is_empty()
+        && !is_interrupted_marker(text)
+        && !text
+            .chars()
+            .take(200)
+            .collect::<String>()
+            .to_ascii_lowercase()
+            .contains("<task-notification"))
+    .then_some(text)
+}
+
+pub(crate) fn system_error_text(entry: &Value) -> Option<String> {
     if entry.get("type").and_then(Value::as_str) != Some("system") {
         return None;
     }
@@ -205,6 +232,17 @@ fn parse_session_file(
             continue;
         }
 
+        if let Some(text) = queued_command_text(&entry) {
+            if first_user.is_empty() {
+                first_user = text.to_owned();
+            }
+            last_user = text.to_owned();
+            last_user_pos = pos;
+            last_role = Some("user");
+            last_is_error = false;
+            last_interrupted = false;
+            continue;
+        }
         if entry_type == "user" {
             let origin_kind = entry
                 .get("origin")
@@ -233,8 +271,7 @@ fn parse_session_file(
             let Some(msg) = entry.get("message").and_then(Value::as_object) else {
                 continue;
             };
-            let is_api_err =
-                entry.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true);
+            let is_api_err = entry.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true);
             let text = extract_text(msg.get("content"));
             let stop_reason = msg
                 .get("stop_reason")
@@ -273,7 +310,10 @@ fn parse_session_file(
     } else if last_role == Some("user") {
         STATUS_PENDING
     } else if last_role == Some("assistant")
-        && matches!(last_stop_reason.as_deref(), Some("end_turn" | "stop_sequence"))
+        && matches!(
+            last_stop_reason.as_deref(),
+            Some("end_turn" | "stop_sequence")
+        )
     {
         STATUS_DONE
     } else {
@@ -296,7 +336,9 @@ fn parse_session_file(
         .chars()
         .take(60)
         .collect();
-    let loop_count = sesskit_stats::loops::claude_from_bytes(&bytes).ok().flatten();
+    let loop_count = sesskit_stats::loops::claude_from_bytes(&bytes)
+        .ok()
+        .flatten();
 
     Some(SessionInfo {
         source: "claude".to_string(),
@@ -351,6 +393,21 @@ impl RuntimeParser for ClaudeParser {
         Ok(sessions)
     }
 
+    fn find_exact(&self, id: &str, opts: &ScanOptions) -> Option<SessionInfo> {
+        if id.len() != 36 || !id.bytes().all(|c| c == b'-' || c.is_ascii_hexdigit()) {
+            return None;
+        }
+        let mut files = Vec::new();
+        collect_jsonl_files(&projects_root(&opts.home), 1, &mut files);
+        let mut exact = files
+            .into_iter()
+            .filter(|(path, _, _)| path.file_stem().and_then(|s| s.to_str()) == Some(id))
+            .filter_map(|(path, mtime, size)| parse_session_file(&path, mtime, size, opts))
+            .filter(|session| session.id == id);
+        let first = exact.next()?;
+        exact.next().is_none().then_some(first)
+    }
+
     fn load_conversation(
         &self,
         session: &SessionInfo,
@@ -396,6 +453,19 @@ impl RuntimeParser for ClaudeParser {
             let ts = parse_json_timestamp(entry.get("timestamp"));
             if let Some(err_txt) = system_error_text(&entry) {
                 pending_error = Some((err_txt, ts));
+                continue;
+            }
+            if let Some(text) = queued_command_text(&entry) {
+                if include_errors {
+                    flush_error(&mut messages, &mut pending_error);
+                } else {
+                    pending_error = None;
+                }
+                messages.push(ConversationMessage {
+                    role: "user",
+                    text: text.to_owned(),
+                    timestamp: ts,
+                });
                 continue;
             }
             let entry_type = entry.get("type").and_then(Value::as_str).unwrap_or("");

@@ -59,7 +59,9 @@ pub fn probe_ts(line: &[u8]) -> Option<f64> {
     let rest = &line[at + 1..];
     let close = memchr::memchr(b'"', rest)?;
     let text = std::str::from_utf8(&rest[..close]).ok()?;
-    OffsetDateTime::parse(text, &Rfc3339).ok().map(|t| t.unix_timestamp_nanos() as f64 / 1e9)
+    OffsetDateTime::parse(text, &Rfc3339)
+        .ok()
+        .map(|t| t.unix_timestamp_nanos() as f64 / 1e9)
 }
 
 /// Byte offset of the first line whose probed timestamp is at or after
@@ -80,7 +82,9 @@ pub fn window_offset(bytes: &[u8], start: f64) -> usize {
         let mut cur = begin;
         // Walk forward until a line with a timestamp (bounded).
         for _ in 0..64 {
-            let stop = memchr::memchr(b'\n', &bytes[cur..]).map(|i| cur + i).unwrap_or(bytes.len());
+            let stop = memchr::memchr(b'\n', &bytes[cur..])
+                .map(|i| cur + i)
+                .unwrap_or(bytes.len());
             if let Some(ts) = probe_ts(&bytes[cur..stop]) {
                 return Some((begin, cur, Some(ts)));
             }
@@ -115,11 +119,15 @@ pub fn window_offset(bytes: &[u8], start: f64) -> usize {
         }
     }
     // Linear finish inside the last small span; back up to a line start.
-    let begin = memchr::memrchr(b'\n', &bytes[..lo]).map(|i| i + 1).unwrap_or(0);
+    let begin = memchr::memrchr(b'\n', &bytes[..lo])
+        .map(|i| i + 1)
+        .unwrap_or(0);
     let mut cur = begin;
     let mut last_untimed: Option<usize> = None;
     while cur < bytes.len() {
-        let stop = memchr::memchr(b'\n', &bytes[cur..]).map(|i| cur + i).unwrap_or(bytes.len());
+        let stop = memchr::memchr(b'\n', &bytes[cur..])
+            .map(|i| cur + i)
+            .unwrap_or(bytes.len());
         match probe_ts(&bytes[cur..stop]) {
             Some(ts) if ts >= start => return last_untimed.unwrap_or(cur),
             Some(_) => last_untimed = None,
@@ -198,7 +206,9 @@ pub fn top_level<'a, const N: usize>(line: &'a [u8], keys: [&[u8]; N]) -> [Optio
         if i >= n || line[i] != b'"' {
             return out;
         }
-        let Some(kend) = string_end(line, i) else { return out };
+        let Some(kend) = string_end(line, i) else {
+            return out;
+        };
         let key = &line[i + 1..kend - 1];
         i = kend;
         ws(&mut i);
@@ -213,7 +223,9 @@ pub fn top_level<'a, const N: usize>(line: &'a [u8], keys: [&[u8]; N]) -> [Optio
         let start = i;
         let value = match line[i] {
             b'"' => {
-                let Some(e) = string_end(line, i) else { return out };
+                let Some(e) = string_end(line, i) else {
+                    return out;
+                };
                 i = e;
                 Raw::Str(&line[start + 1..e - 1])
             }
@@ -222,14 +234,19 @@ pub fn top_level<'a, const N: usize>(line: &'a [u8], keys: [&[u8]; N]) -> [Optio
                 while i < n {
                     // Skip plain bytes up to the next quote or bracket.
                     if !matches!(line[i], b'"' | b'{' | b'[' | b'}' | b']') {
-                        match line[i..].iter().position(|b| matches!(b, b'"' | b'{' | b'[' | b'}' | b']')) {
+                        match line[i..]
+                            .iter()
+                            .position(|b| matches!(b, b'"' | b'{' | b'[' | b'}' | b']'))
+                        {
                             Some(off) => i += off,
                             None => break,
                         }
                     }
                     match line[i] {
                         b'"' => {
-                            let Some(e) = string_end(line, i) else { return out };
+                            let Some(e) = string_end(line, i) else {
+                                return out;
+                            };
                             i = e;
                             continue;
                         }
@@ -252,7 +269,8 @@ pub fn top_level<'a, const N: usize>(line: &'a [u8], keys: [&[u8]; N]) -> [Optio
                 }
             }
             _ => {
-                while i < n && line[i] != b',' && line[i] != b'}' && !line[i].is_ascii_whitespace() {
+                while i < n && line[i] != b',' && line[i] != b'}' && !line[i].is_ascii_whitespace()
+                {
                     i += 1;
                 }
                 Raw::Lit(&line[start..i])
@@ -278,7 +296,9 @@ pub fn top_level<'a, const N: usize>(line: &'a [u8], keys: [&[u8]; N]) -> [Optio
 /// RFC 3339 timestamp from a raw string value.
 pub fn raw_ts(raw: Option<Raw>) -> Option<f64> {
     let text = raw?.str()?.trim();
-    OffsetDateTime::parse(text, &Rfc3339).ok().map(|t| t.unix_timestamp_nanos() as f64 / 1e9)
+    OffsetDateTime::parse(text, &Rfc3339)
+        .ok()
+        .map(|t| t.unix_timestamp_nanos() as f64 / 1e9)
 }
 
 pub fn contains(line: &[u8], needle: &[u8]) -> bool {
@@ -305,7 +325,8 @@ mod tests {
     #[test]
     fn top_level_skips_nested_values() {
         let line = br#"{"type":"x","details":{"id":"nested","a":[{"id":"deep"}],"s":"q\"}"},"id":"top","n":12,"flag":true,"parentId":null}"#;
-        let [t, id, n, flag, parent, missing] = top_level(line, [b"type", b"id", b"n", b"flag", b"parentId", b"nope"]);
+        let [t, id, n, flag, parent, missing] =
+            top_level(line, [b"type", b"id", b"n", b"flag", b"parentId", b"nope"]);
         assert_eq!(t, Some(Raw::Str(b"x")));
         assert_eq!(id, Some(Raw::Str(b"top")));
         assert_eq!(n, Some(Raw::Lit(b"12")));

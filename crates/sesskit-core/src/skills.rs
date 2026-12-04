@@ -136,7 +136,9 @@ pub fn extract_skills_from_events(events: &[TranscriptEvent]) -> Vec<SkillInvoca
                 }
             }
             "tool_call" => {
-                let Some(ref tool_name) = ev.name else { continue };
+                let Some(ref tool_name) = ev.name else {
+                    continue;
+                };
                 let low = tool_name.to_lowercase();
                 if low == "skill" || low.ends_with("_skill") {
                     if let Some(ref input) = ev.input {
@@ -299,7 +301,11 @@ pub fn run_skills(q: &SkillsQuery) -> Result<serde_json::Value, ApiError> {
         if let Some(ref trig) = q.trigger {
             invs.retain(|i| i.trigger == trig.as_str());
         }
-        let state = if invs.is_empty() { "empty" } else { "available" };
+        let state = if invs.is_empty() {
+            "empty"
+        } else {
+            "available"
+        };
         let paired: Vec<(String, String, SkillInvocation)> = invs
             .iter()
             .cloned()

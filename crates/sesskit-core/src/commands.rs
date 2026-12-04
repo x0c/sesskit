@@ -9,7 +9,7 @@ use crate::models::{
     DEFAULT_SEARCH_FIELDS, DEFAULT_SHOW_FIELDS,
 };
 use crate::parsers::{parser_by_id, registered_parsers, RuntimeParser, ScanOptions};
-use crate::paths::{assert_not_history_path, atomic_write_json};
+use crate::paths::{assert_safe_output, atomic_write_json};
 use crate::timeutil::format_message_time;
 
 #[derive(Debug, Clone)]
@@ -118,7 +118,8 @@ pub fn run_list(q: &ListQuery) -> Result<serde_json::Value, ApiError> {
         include_missing_cwd: q.include_missing_cwd,
         home: q.home.clone(),
     };
-    let (all_sessions, scan_errors) = scan_map(&parsers, &opts);
+    let (mut all_sessions, scan_errors) = scan_map(&parsers, &opts);
+    crate::liveness::apply(&mut all_sessions, &q.home);
     let cwd_needle = q.cwd.as_deref().map(str::to_lowercase);
 
     let mut candidates: Vec<SessionInfo> = all_sessions
@@ -134,10 +135,7 @@ pub fn run_list(q: &ListQuery) -> Result<serde_json::Value, ApiError> {
                     return false;
                 }
             }
-            if q.live_only && !s.live {
-                return false;
-            }
-            true
+            !q.live_only || s.live
         })
         .collect();
 
@@ -177,7 +175,11 @@ pub fn run_list(q: &ListQuery) -> Result<serde_json::Value, ApiError> {
     Ok(data)
 }
 
-fn score_quick_match(session: &SessionInfo, title: &str, keywords: &[String]) -> (usize, Vec<String>) {
+fn score_quick_match(
+    session: &SessionInfo,
+    title: &str,
+    keywords: &[String],
+) -> (usize, Vec<String>) {
     let sources: [(&str, &str, usize); 7] = [
         ("title", title, 100),
         ("fallback_title", &session.fallback_title, 80),
@@ -194,7 +196,10 @@ fn score_quick_match(session: &SessionInfo, title: &str, keywords: &[String]) ->
             continue;
         }
         let low = value.to_lowercase();
-        let hits = keywords.iter().filter(|kw| low.contains(kw.as_str())).count();
+        let hits = keywords
+            .iter()
+            .filter(|kw| low.contains(kw.as_str()))
+            .count();
         if hits > 0 {
             score += weight * hits;
             matched.push(name.to_string());
@@ -231,7 +236,8 @@ pub fn run_search(q: &SearchQuery) -> Result<serde_json::Value, ApiError> {
         include_missing_cwd: q.include_missing_cwd,
         home: q.home.clone(),
     };
-    let (all_sessions, scan_errors) = scan_map(&parsers, &opts);
+    let (mut all_sessions, scan_errors) = scan_map(&parsers, &opts);
+    crate::liveness::apply(&mut all_sessions, &q.home);
 
     struct Hit {
         score: usize,
@@ -364,10 +370,7 @@ fn match_sessions(sessions: Vec<SessionInfo>, ident: &str) -> Vec<SessionInfo> {
         .collect()
 }
 
-pub fn resolve_ref(
-    session_ref: &str,
-    opts: &ScanOptions,
-) -> Result<SessionInfo, ApiError> {
+pub fn resolve_ref(session_ref: &str, opts: &ScanOptions) -> Result<SessionInfo, ApiError> {
     if session_ref.is_empty() {
         return Err(ApiError::usage("missing session reference"));
     }
@@ -378,7 +381,14 @@ pub fn resolve_ref(
                 "unregistered runtime: {rt_id}"
             )));
         };
-        let rows = parser.scan_sessions(opts).unwrap_or_default();
+        if !ident.is_empty() {
+            if let Some(session) = parser.find_exact(ident, opts) {
+                return Ok(session);
+            }
+        } else {
+            return Err(ApiError::usage("missing session identifier"));
+        }
+        let rows = parser.scan_sessions(opts).map_err(ApiError::not_found)?;
         match_sessions(rows, ident)
     } else {
         let parsers = registered_parsers();
@@ -393,7 +403,10 @@ pub fn resolve_ref(
             EXIT_NOT_FOUND,
         )
         .with_hint("check the id/prefix; try sesskit search or sesskit list")
-        .with_next_commands([format!("sesskit search {session_ref}"), "sesskit list".to_string()]));
+        .with_next_commands([
+            format!("sesskit search {session_ref}"),
+            "sesskit list".to_string(),
+        ]));
     }
 
     let exact: Vec<&SessionInfo> = matches
@@ -445,21 +458,27 @@ pub fn run_show(q: &ShowQuery) -> Result<serde_json::Value, ApiError> {
     };
 
     let mut payload = session.to_cli_payload(None);
-    let msg_json: Vec<serde_json::Value> = shown.iter().map(ConversationMessage::to_cli_json).collect();
+    let msg_json: Vec<serde_json::Value> =
+        shown.iter().map(ConversationMessage::to_cli_json).collect();
     let shown_len = msg_json.len();
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("messages".to_string(), serde_json::Value::Array(msg_json));
-        obj.insert("message_count_shown".to_string(), serde_json::json!(shown_len));
-        obj.insert("message_count_total".to_string(), serde_json::json!(total_messages));
+        obj.insert(
+            "message_count_shown".to_string(),
+            serde_json::json!(shown_len),
+        );
+        obj.insert(
+            "message_count_total".to_string(),
+            serde_json::json!(total_messages),
+        );
     }
 
     if let Some(ref out_path) = q.out {
-        assert_not_history_path(out_path, &[Path::new(&session.path)])
+        assert_safe_output(out_path, &q.home, &[Path::new(&session.path)])
             .map_err(ApiError::usage)?;
         let env = ok(&payload);
-        let written = atomic_write_json(out_path, &env, q.compact).map_err(|e| {
-            ApiError::new("usage_error", e.to_string(), EXIT_USAGE)
-        })?;
+        let written = atomic_write_json(out_path, &env, q.compact)
+            .map_err(|e| ApiError::new("usage_error", e.to_string(), EXIT_USAGE))?;
         let output_bytes = std::fs::metadata(&written).map(|m| m.len()).unwrap_or(0);
         let list_fields = if q.compact {
             Some(
@@ -478,8 +497,14 @@ pub fn run_show(q: &ShowQuery) -> Result<serde_json::Value, ApiError> {
                 serde_json::json!(written.to_string_lossy()),
             );
             obj.insert("output_bytes".to_string(), serde_json::json!(output_bytes));
-            obj.insert("message_count_written".to_string(), serde_json::json!(shown_len));
-            obj.insert("message_count_total".to_string(), serde_json::json!(total_messages));
+            obj.insert(
+                "message_count_written".to_string(),
+                serde_json::json!(shown_len),
+            );
+            obj.insert(
+                "message_count_total".to_string(),
+                serde_json::json!(total_messages),
+            );
             obj.insert("messages_omitted".to_string(), serde_json::json!(true));
         }
         return Ok(summary);
@@ -562,8 +587,10 @@ pub fn run_export(q: &ExportQuery) -> Result<serde_json::Value, ApiError> {
         };
         total_messages_written += messages.len();
         let mut payload = session.to_cli_payload(None);
-        let msg_json: Vec<serde_json::Value> =
-            messages.iter().map(ConversationMessage::to_cli_json).collect();
+        let msg_json: Vec<serde_json::Value> = messages
+            .iter()
+            .map(ConversationMessage::to_cli_json)
+            .collect();
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("messages".to_string(), serde_json::Value::Array(msg_json));
             obj.insert(
@@ -614,7 +641,7 @@ pub fn run_export(q: &ExportQuery) -> Result<serde_json::Value, ApiError> {
         .filter(|s| !s.path.is_empty())
         .map(|s| PathBuf::from(&s.path))
         .collect();
-    assert_not_history_path(out_path, &protected).map_err(ApiError::usage)?;
+    assert_safe_output(out_path, &q.home, &protected).map_err(ApiError::usage)?;
     let env = ok(&data);
     let written = atomic_write_json(out_path, &env, q.compact)
         .map_err(|e| ApiError::new("usage_error", e.to_string(), EXIT_USAGE))?;

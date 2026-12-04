@@ -53,7 +53,11 @@ const CODEX: Fields = &[
 ];
 const OPENCODE: Fields = &[
     ("text", Raw),
+    ("role", Raw),
+    ("parts", CONTENT),
     ("content", CONTENT),
+    ("finishReason", Raw),
+    ("finish_reason", Raw),
     ("error", Raw),
     ("finish", Raw),
     ("outcome", Raw),
@@ -61,11 +65,65 @@ const OPENCODE: Fields = &[
     ("metadata", Nested(&[("source", Raw)])),
 ];
 
+const CODEX_LIST: Fields = &[
+    ("type", Raw),
+    ("timestamp", Raw),
+    (
+        "payload",
+        Nested(&[
+            ("type", Raw),
+            ("role", Raw),
+            ("id", Raw),
+            ("cwd", Raw),
+            ("message", Raw),
+            ("last_agent_message", Raw),
+            ("error", Raw),
+            ("reason", Raw),
+            ("thread_source", Raw),
+            ("source", Raw),
+            ("content", CONTENT),
+        ]),
+    ),
+];
+
+const PI_FIELDS: Fields = &[
+    ("type", Raw),
+    ("id", Raw),
+    ("parentId", Raw),
+    ("cwd", Raw),
+    ("timestamp", Raw),
+    ("name", Raw),
+    (
+        "message",
+        Nested(&[
+            ("role", Raw),
+            ("timestamp", Raw),
+            ("stopReason", Raw),
+            ("errorMessage", Raw),
+            (
+                "content",
+                Nested(&[("type", Raw), ("text", Raw), ("thinking", Raw)]),
+            ),
+        ]),
+    ),
+];
+
+const PI_TOOL_RESULT: Fields = &[
+    ("type", Raw),
+    ("id", Raw),
+    ("parentId", Raw),
+    ("timestamp", Raw),
+    ("message", Nested(&[("role", Raw), ("timestamp", Raw)])),
+];
+
 fn fields(profile: &str) -> Option<Fields> {
     match profile {
         "claude_excerpt" => Some(CLAUDE),
         "codex_excerpt" => Some(CODEX),
         "opencode_list" => Some(OPENCODE),
+        "codex_list" => Some(CODEX_LIST),
+        "pi_list" => Some(PI_FIELDS),
+        "pi_tool_result" => Some(PI_TOOL_RESULT),
         _ => None,
     }
 }
@@ -148,6 +206,21 @@ fn project_value(raw: &str, fields: Fields) -> Result<String, serde_json::Error>
 /// decoder, never interpret this as an empty or successfully parsed record.
 pub fn project_json(raw: &str, profile: &str) -> Option<String> {
     project_value(raw, fields(profile)?).ok()
+}
+
+/// Decode a compact listing row without materializing unrelated large fields.
+pub fn listing_value(raw: &[u8], profile: &str) -> Option<serde_json::Value> {
+    if raw.len() >= 4096 {
+        if let Some(projected) = std::str::from_utf8(raw)
+            .ok()
+            .and_then(|s| project_json(s, profile))
+        {
+            if let Ok(value) = serde_json::from_str(&projected) {
+                return Some(value);
+            }
+        }
+    }
+    serde_json::from_slice(raw).ok()
 }
 
 #[cfg(test)]

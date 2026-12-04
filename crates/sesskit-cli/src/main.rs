@@ -320,6 +320,9 @@ struct UsageArgs {
     /// Filter by native model name (repeatable)
     #[arg(long = "model")]
     models: Vec<String>,
+    /// Pi history view: all-branches or active-branch
+    #[arg(long, value_parser = ["all-branches", "active-branch"], default_value = "all-branches")]
+    view: String,
     /// Per-runtime scan depth for reference resolution (default 200)
     #[arg(long, default_value_t = 200)]
     scan_limit: usize,
@@ -384,11 +387,20 @@ struct StreamArgs {
     #[arg(long)]
     unbounded: bool,
     /// Max follow seconds (default 60)
-    #[arg(long, default_value_t = 60.0)]
+    #[arg(long, visible_alias = "duration", default_value_t = 60.0)]
     timeout: f64,
     /// Max event records to emit (default 1000)
     #[arg(long, default_value_t = 1000)]
     max_events: usize,
+    /// Total output records, including the checkpoint and end record
+    #[arg(long, default_value_t = 1000)]
+    max_records: usize,
+    /// Stop after this many polls
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    polls: Option<u32>,
+    /// Polling interval in seconds (legacy spelling)
+    #[arg(long, conflicts_with = "poll_interval_ms")]
+    interval: Option<f64>,
     /// Max JSONL bytes to emit (default 262144)
     #[arg(long, default_value_t = 262_144)]
     max_bytes: usize,
@@ -666,6 +678,7 @@ fn cmd_usage(args: &UsageArgs) -> Result<(serde_json::Value, bool), ApiError> {
         turn_id: args.turn_id.clone(),
         message_id: args.message_id.clone(),
         models: args.models.clone(),
+        active_branch: args.view == "active-branch",
         scan_limit: args.scan_limit,
         include_missing_cwd: args.include_missing_cwd,
     };
@@ -715,8 +728,12 @@ fn cmd_stream(args: &StreamArgs) -> ExitCode {
         unbounded: args.unbounded,
         timeout_secs: args.timeout,
         max_events: args.max_events,
+        max_records: args.max_records,
         max_bytes: args.max_bytes,
-        poll_interval_ms: args.poll_interval_ms,
+        poll_interval_ms: args
+            .interval
+            .map_or(args.poll_interval_ms, |s| (s * 1000.0) as u64),
+        polls: args.polls.map(|n| n as usize),
         cursor: args.cursor.clone(),
         scan_limit: args.limit,
         include_missing_cwd: args.include_missing_cwd,

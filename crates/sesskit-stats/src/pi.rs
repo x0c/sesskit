@@ -16,17 +16,30 @@ fn observe(item: &Value, ts: Option<f64>, out: &mut Vec<Observation>) {
         // records that never enter known_total.
         return;
     }
-    let Some(message) = item.get("message").filter(|m| m.is_object()) else { return };
+    let Some(message) = item.get("message").filter(|m| m.is_object()) else {
+        return;
+    };
     let usage = message.get("usage").filter(|u| u.is_object());
     let model = message.get("model").and_then(Value::as_str);
     if usage.is_none() && model.is_none() {
         return;
     }
     let g = |k: &str| usage.and_then(|u| int_of(u.get(k)));
-    let (input, output, cache_read, cache_write, reasoning, total) =
-        (g("input"), g("output"), g("cacheRead"), g("cacheWrite"), g("reasoning"), g("totalTokens"));
-    let cost = usage.and_then(|u| u.get("cost")).filter(|c| c.is_object()).and_then(|c| cost_of(c.get("total")));
-    if [input, output, cache_read, cache_write, reasoning, total].iter().all(Option::is_none)
+    let (input, output, cache_read, cache_write, reasoning, total) = (
+        g("input"),
+        g("output"),
+        g("cacheRead"),
+        g("cacheWrite"),
+        g("reasoning"),
+        g("totalTokens"),
+    );
+    let cost = usage
+        .and_then(|u| u.get("cost"))
+        .filter(|c| c.is_object())
+        .and_then(|c| cost_of(c.get("total")));
+    if [input, output, cache_read, cache_write, reasoning, total]
+        .iter()
+        .all(Option::is_none)
         && cost.is_none()
         && model.is_none()
     {
@@ -37,16 +50,30 @@ fn observe(item: &Value, ts: Option<f64>, out: &mut Vec<Observation>) {
     let response = str_of(message.get("responseId")).or_else(|| str_of(message.get("response_id")));
     out.push(Observation {
         record: String::new(),
-        scope: if assistant { Scope::Message } else { Scope::Unknown },
+        scope: if assistant {
+            Scope::Message
+        } else {
+            Scope::Unknown
+        },
         counter: Counter::Absolute,
         response_id: response,
         turn_id: None,
         message_id: id.clone(),
         scope_id: id,
         counter_name: None,
-        model: model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty()),
+        model: model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty()),
         context_model: None,
-        normalized: Normalized::inclusive(input, cache_read, cache_write, output, reasoning, total, cost),
+        normalized: Normalized::inclusive(
+            input,
+            cache_read,
+            cache_write,
+            output,
+            reasoning,
+            total,
+            cost,
+        ),
         ts,
     });
 }
@@ -99,28 +126,60 @@ fn active_branch(bytes: &[u8]) -> Option<(HashSet<Vec<u8>>, bool)> {
             break; // cycle guard
         }
         has_user |= users.contains(id);
-        cur = parent.get(id).copied().flatten().filter(|p| parent.contains_key(p));
+        cur = parent
+            .get(id)
+            .copied()
+            .flatten()
+            .filter(|p| parent.contains_key(p));
     }
     branch.retain(|id| messages.contains(id.as_slice()));
     Some((branch, has_user))
 }
 
 pub fn read(path: &Path, window: &Window) -> Option<SessionStats> {
+    read_builder(path, window, true, false).map(|builder| builder.finish(window))
+}
+
+pub fn read_observations(path: &Path, active_only: bool) -> Option<Vec<Observation>> {
+    let window = Window {
+        start: 0.0,
+        end: f64::MAX,
+        full: true,
+    };
+    read_builder(path, &window, false, active_only).map(|builder| builder.observations)
+}
+
+fn read_builder(
+    path: &Path,
+    window: &Window,
+    count_loops: bool,
+    active_only: bool,
+) -> Option<Builder> {
     let bytes = std::fs::read(path).ok()?;
     let header = jsonl::lines(&bytes, 0).next().and_then(jsonl::parse)?;
     if header.get("type").and_then(Value::as_str) != Some("session") {
         return None;
     }
-    let id = header.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())?.to_string();
+    let id = header
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_string();
     let mut b = Builder::new(Runtime::Pi, id);
-    b.cwd = header.get("cwd").and_then(Value::as_str).filter(|c| !c.is_empty()).map(str::to_string);
+    b.cwd = header
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|c| !c.is_empty())
+        .map(str::to_string);
     b.excluded = cwd_exclusion(b.cwd.as_deref());
     let branch = active_branch(&bytes);
     if b.excluded.is_none() {
         let has_user = match &branch {
             Some((_, has_user)) => *has_user,
             None => jsonl::lines(&bytes, 0).any(|l| match jsonl::top_level(l, [b"message"])[0] {
-                Some(Raw::Obj(m)) => jsonl::top_level(m, [b"role"])[0].and_then(Raw::str) == Some("user"),
+                Some(Raw::Obj(m)) => {
+                    jsonl::top_level(m, [b"role"])[0].and_then(Raw::str) == Some("user")
+                }
                 _ => false,
             }),
         };
@@ -128,7 +187,11 @@ pub fn read(path: &Path, window: &Window) -> Option<SessionStats> {
             b.excluded = Some("empty_history");
         }
     }
-    let from = if window.full { 0 } else { jsonl::window_offset(&bytes, window.start) };
+    let from = if window.full {
+        0
+    } else {
+        jsonl::window_offset(&bytes, window.start)
+    };
     b.examined = (bytes.len() - from) as u64;
     for line in jsonl::lines(&bytes, from) {
         let [ty, id, ts, msg] = jsonl::top_level(line, [b"type", b"id", b"timestamp", b"message"]);
@@ -141,11 +204,22 @@ pub fn read(path: &Path, window: &Window) -> Option<SessionStats> {
                 (Some(_), None) => false,
                 (None, _) => true,
             };
-            if on_branch && matches!(role.and_then(Raw::str), Some("user" | "assistant" | "toolResult")) {
+            if on_branch
+                && matches!(
+                    role.and_then(Raw::str),
+                    Some("user" | "assistant" | "toolResult")
+                )
+            {
                 b.activity.push(t);
             }
         }
+        let on_branch = match (&branch, id.and_then(Raw::str)) {
+            (Some((ids, _)), Some(id)) => ids.contains(id.as_bytes()),
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
         if ty.and_then(Raw::str) == Some("message")
+            && (!active_only || on_branch)
             && (jsonl::contains(m, b"\"usage\"") || jsonl::contains(m, b"\"model\""))
         {
             if let Some(item) = jsonl::parse(line) {
@@ -153,8 +227,8 @@ pub fn read(path: &Path, window: &Window) -> Option<SessionStats> {
             }
         }
     }
-    if window.full {
+    if window.full && count_loops {
         b.loop_count = crate::loops::pi_from_bytes(&bytes).ok().flatten();
     }
-    Some(b.finish(window))
+    Some(b)
 }

@@ -6,7 +6,6 @@ use std::time::Duration;
 use rayon::prelude::*;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
-use sesskit_stats::jsonl;
 
 use crate::envelope::ApiError;
 use crate::models::{
@@ -21,7 +20,10 @@ use crate::timeutil::format_message_time;
 pub struct AntigravityParser;
 
 fn conv_id_and_root(path: &Path) -> Option<(String, Option<PathBuf>)> {
-    if let Some(logs_dir) = path.parent().filter(|p| p.file_name().is_some_and(|n| n == "logs")) {
+    if let Some(logs_dir) = path
+        .parent()
+        .filter(|p| p.file_name().is_some_and(|n| n == "logs"))
+    {
         if let Some(sys_dir) = logs_dir
             .parent()
             .filter(|p| p.file_name().is_some_and(|n| n == ".system_generated"))
@@ -66,7 +68,7 @@ fn read_summary_title(root: &Path, cid: &str) -> Option<String> {
     .filter(|s| !s.is_empty())
 }
 
-fn unwrap_user_request(content: &str) -> String {
+pub(crate) fn unwrap_user_request(content: &str) -> String {
     if let Some(start) = content.find("<USER_REQUEST>") {
         let rest = &content[start + "<USER_REQUEST>".len()..];
         let inner = if let Some(end) = rest.find("</USER_REQUEST>") {
@@ -79,7 +81,7 @@ fn unwrap_user_request(content: &str) -> String {
     content.trim().to_string()
 }
 
-fn is_human_user_row(entry: &Value) -> bool {
+pub(crate) fn is_human_user_row(entry: &Value) -> bool {
     let kind = entry.get("type").and_then(Value::as_str).unwrap_or("");
     if kind != "USER_INPUT" {
         return false;
@@ -93,13 +95,10 @@ fn is_human_user_row(entry: &Value) -> bool {
         }
     }
     let raw = entry.get("content").and_then(Value::as_str).unwrap_or("");
-    if raw.contains("<SYSTEM_MESSAGE>") && !raw.contains("<USER_REQUEST>") {
-        return false;
-    }
-    true
+    !raw.contains("<SYSTEM_MESSAGE>") || raw.contains("<USER_REQUEST>")
 }
 
-fn extract_planner_text(entry: &Value) -> String {
+pub(crate) fn extract_planner_text(entry: &Value) -> String {
     for key in ["response", "text", "content", "message"] {
         if let Some(s) = entry.get(key).and_then(Value::as_str) {
             let trimmed = s.trim();
@@ -111,7 +110,7 @@ fn extract_planner_text(entry: &Value) -> String {
     String::new()
 }
 
-fn extract_error_text(entry: &Value) -> Option<String> {
+pub(crate) fn extract_error_text(entry: &Value) -> Option<String> {
     let kind = entry.get("type").and_then(Value::as_str).unwrap_or("");
     if kind == "ERROR_MESSAGE" || kind == "ERROR" {
         for key in ["error", "message", "content", "detail"] {
@@ -157,10 +156,7 @@ fn parse_transcript(
     let mut last_had_error = false;
     let mut event_time: Option<f64> = None;
 
-    for (idx, line) in jsonl::lines(&bytes, 0).enumerate() {
-        let Some(entry) = jsonl::parse(line) else {
-            continue;
-        };
+    for (idx, entry) in super::antigravity_errors::rows(path, &bytes).enumerate() {
         if !entry.is_object() {
             continue;
         }
@@ -275,10 +271,11 @@ impl RuntimeParser for AntigravityParser {
     }
 
     fn scan_sessions(&self, opts: &ScanOptions) -> Result<Vec<SessionInfo>, String> {
-        let mut files: Vec<(PathBuf, f64, u64)> = sesskit_stats::antigravity::discover(&opts.home, 0.0)
-            .into_iter()
-            .filter_map(|p| file_mtime_and_size(&p).map(|(m, s)| (p, m, s)))
-            .collect();
+        let mut files: Vec<(PathBuf, f64, u64)> =
+            sesskit_stats::antigravity::discover(&opts.home, 0.0)
+                .into_iter()
+                .filter_map(|p| file_mtime_and_size(&p).map(|(m, s)| (p, m, s)))
+                .collect();
         files.sort_by(|a, b| b.1.total_cmp(&a.1));
 
         let scan_cap = opts.limit.saturating_mul(4).max(40);
@@ -306,10 +303,7 @@ impl RuntimeParser for AntigravityParser {
             ))
         })?;
         let mut messages: Vec<ConversationMessage> = Vec::new();
-        for line in jsonl::lines(&bytes, 0) {
-            let Some(entry) = jsonl::parse(line) else {
-                continue;
-            };
+        for entry in super::antigravity_errors::rows(Path::new(&session.path), &bytes) {
             if !entry.is_object() {
                 continue;
             }

@@ -44,8 +44,10 @@ jobs:
           rustup target add ${{ matrix.target }}
       - name: Lint and test workspace
         run: |
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace --locked
+          rustup component add rustfmt
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+          cargo test --workspace --all-features --locked
       - name: Build release binary
         run: |
           cargo build --release --locked --target ${{ matrix.target }} -p sesskit-cli

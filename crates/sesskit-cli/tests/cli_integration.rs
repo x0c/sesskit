@@ -24,7 +24,10 @@ fn make_temp_home(tag: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("sesskit-rs-test-{tag}-{}-{nonce}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "sesskit-rs-test-{tag}-{}-{nonce}",
+        std::process::id()
+    ));
     fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -163,7 +166,10 @@ fn full_14_command_isolated_lifecycle() {
     fs::create_dir_all(&kimi_dir).unwrap();
     fs::write(
         kimi_dir.join("state.json"),
-        serde_json::to_string(&json!({"id":"session_kimi_perf","cwd":proj_s,"lastTurnReason":"completed"})).unwrap(),
+        serde_json::to_string(
+            &json!({"id":"session_kimi_perf","cwd":proj_s,"lastTurnReason":"completed"}),
+        )
+        .unwrap(),
     )
     .unwrap();
     write_jsonl(
@@ -191,13 +197,26 @@ fn full_14_command_isolated_lifecycle() {
     );
 
     // 2. list --include-missing-cwd includes Claude
-    let out = run_cli(&["list", "--home", &home_s, "--include-missing-cwd", "--compact"]);
+    let out = run_cli(&[
+        "list",
+        "--home",
+        &home_s,
+        "--include-missing-cwd",
+        "--compact",
+    ]);
     assert_eq!(out.status.code(), Some(0));
     let listed_all: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(listed_all["data"]["count"], 4);
 
     // 3. search --deep
-    let out = run_cli(&["search", "deep-needle-token", "--deep", "--home", &home_s, "--compact"]);
+    let out = run_cli(&[
+        "search",
+        "deep-needle-token",
+        "--deep",
+        "--home",
+        &home_s,
+        "--compact",
+    ]);
     assert_eq!(out.status.code(), Some(0));
     let found: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(found["data"]["count"], 1);
@@ -205,7 +224,14 @@ fn full_14_command_isolated_lifecycle() {
 
     // 4. show --include-errors + --out + history overwrite refusal
     let show_no = run_cli(&["show", "codex:codex-err-4444", "--full", "--home", &home_s]);
-    let show_err = run_cli(&["show", "codex:codex-err-4444", "--full", "--include-errors", "--home", &home_s]);
+    let show_err = run_cli(&[
+        "show",
+        "codex:codex-err-4444",
+        "--full",
+        "--include-errors",
+        "--home",
+        &home_s,
+    ]);
     assert_eq!(
         serde_json::from_slice::<Value>(&show_no.stdout).unwrap()["data"]["messages"]
             .as_array()
@@ -245,36 +271,169 @@ fn full_14_command_isolated_lifecycle() {
     assert_eq!(exp.status.code(), Some(0));
     assert!(exp_file.is_file());
 
+    let original = fs::read(&pi_file).unwrap();
+    let encoded_history = pi_file.to_str().unwrap();
+    let filtered = run_cli(&[
+        "export",
+        "--runtime",
+        "pi",
+        "--since",
+        "2099-01-01",
+        "--out",
+        encoded_history,
+        "--home",
+        &home_s,
+    ]);
+    assert_eq!(filtered.status.code(), Some(2));
+    let other_runtime = run_cli(&[
+        "show",
+        "codex:codex-err-4444",
+        "--out",
+        encoded_history,
+        "--home",
+        &home_s,
+    ]);
+    assert_eq!(other_runtime.status.code(), Some(2));
+    #[cfg(unix)]
+    {
+        let alias = home.join("history-alias");
+        std::os::unix::fs::symlink(pi_file.parent().unwrap(), &alias).unwrap();
+        let output = alias.join(pi_file.file_name().unwrap());
+        let r = run_cli(&[
+            "export",
+            "--runtime",
+            "codex",
+            "--out",
+            output.to_str().unwrap(),
+            "--home",
+            &home_s,
+        ]);
+        assert_eq!(r.status.code(), Some(2));
+    }
+    assert_eq!(fs::read(&pi_file).unwrap(), original);
+
     // 6. share
-    let sh = run_cli(&["share", "pi:pi-rich-77777777", "--home", &home_s, "--compact"]);
+    let codex_share = run_cli(&[
+        "share",
+        "codex:codex-err-4444",
+        "--home",
+        &home_s,
+        "--compact",
+    ]);
+    let codex_share: Value = serde_json::from_slice(&codex_share.stdout).unwrap();
+    assert_eq!(
+        codex_share["data"]["events"][1]["text"],
+        "rate limit reached"
+    );
+    let sh = run_cli(&[
+        "share",
+        "pi:pi-rich-77777777",
+        "--home",
+        &home_s,
+        "--compact",
+    ]);
     assert_eq!(sh.status.code(), Some(0));
     let sh_json: Value = serde_json::from_slice(&sh.stdout).unwrap();
     assert_eq!(sh_json["data"]["schema"], "sesskit.transcript/v1");
     assert_eq!(sh_json["data"]["event_count"], 5);
 
     // 7. skills
-    let sk = run_cli(&["skills", "pi:pi-rich-77777777", "--home", &home_s, "--compact"]);
+    let sk = run_cli(&[
+        "skills",
+        "pi:pi-rich-77777777",
+        "--home",
+        &home_s,
+        "--compact",
+    ]);
     assert_eq!(sk.status.code(), Some(0));
     let sk_json: Value = serde_json::from_slice(&sk.stdout).unwrap();
     assert_eq!(sk_json["data"]["schema"], "sesskit.skills/v1");
     assert_eq!(sk_json["data"]["invocations"].as_array().unwrap().len(), 2);
 
     // 8. verify
-    let vf = run_cli(&["verify", "--sample", "10", "--home", &home_s, "--compact"]);
+    let vf = run_cli(&[
+        "verify",
+        "--runtime",
+        "pi",
+        "--runtime",
+        "codex",
+        "--runtime",
+        "kimi",
+        "--sample",
+        "10",
+        "--home",
+        &home_s,
+        "--compact",
+    ]);
     assert_eq!(vf.status.code(), Some(0));
     let vf_json: Value = serde_json::from_slice(&vf.stdout).unwrap();
     assert_eq!(vf_json["data"]["passed"], true);
     assert_eq!(vf_json["data"]["totals"]["loaded"], 3);
+    let empty = run_cli(&[
+        "verify",
+        "--sample",
+        "0",
+        "--runtime",
+        "pi",
+        "--home",
+        &home_s,
+    ]);
+    assert_eq!(empty.status.code(), Some(1));
+    let empty: Value = serde_json::from_slice(&empty.stdout).unwrap();
+    assert_eq!(empty["data"]["verification_state"], "unverified");
 
     // 9. usage
-    let us = run_cli(&["usage", "pi:pi-rich-77777777", "--detail", "records", "--limit", "1", "--home", &home_s, "--compact"]);
+    let us = run_cli(&[
+        "usage",
+        "pi:pi-rich-77777777",
+        "--detail",
+        "records",
+        "--limit",
+        "1",
+        "--home",
+        &home_s,
+        "--compact",
+    ]);
     assert_eq!(us.status.code(), Some(0));
     let us_json: Value = serde_json::from_slice(&us.stdout).unwrap();
     assert_eq!(us_json["data"]["schema"], "sesskit.usage/v1");
-    assert_eq!(us_json["data"]["summary"]["metrics"]["total_tokens"]["known_total"], 1500);
+    assert_eq!(
+        us_json["data"]["summary"]["metrics"]["total_tokens"]["known_total"],
+        1500
+    );
+    assert_eq!(
+        us_json["data"]["summary"]["metrics"]["input_total"]["known_total"],
+        1000
+    );
+    assert_eq!(
+        us_json["data"]["detail"]["items"][0]["correlation"]["message_id"],
+        "m2"
+    );
+    let missing = run_cli(&[
+        "usage",
+        "pi:pi-rich-77777777",
+        "--detail",
+        "records",
+        "--message-id",
+        "missing",
+        "--home",
+        &home_s,
+    ]);
+    assert_eq!(missing.status.code(), Some(0));
+    let missing: Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert!(missing["data"]["summary"]["metrics"]["total_tokens"]["known_total"].is_null());
+    assert_eq!(missing["data"]["detail"]["returned"], 0);
 
     // 10. performance
-    let pf = run_cli(&["performance", "kimi:session_kimi_perf", "--detail", "records", "--home", &home_s, "--compact"]);
+    let pf = run_cli(&[
+        "performance",
+        "kimi:session_kimi_perf",
+        "--detail",
+        "records",
+        "--home",
+        &home_s,
+        "--compact",
+    ]);
     assert_eq!(pf.status.code(), Some(0));
     let pf_json: Value = serde_json::from_slice(&pf.stdout).unwrap();
     assert_eq!(pf_json["data"]["schema"], "sesskit.performance/v1");
@@ -289,9 +448,48 @@ fn full_14_command_isolated_lifecycle() {
         .collect();
     assert_eq!(st_lines.len(), 8); // state + 5 upserts + checkpoint + end
     let cursor = st_lines[6]["cursor"].as_str().unwrap().to_string();
-    let st2 = run_cli(&["stream", "pi:pi-rich-77777777", "--once", "--cursor", &cursor, "--home", &home_s]);
+    let st2 = run_cli(&[
+        "stream",
+        "pi:pi-rich-77777777",
+        "--once",
+        "--cursor",
+        &cursor,
+        "--home",
+        &home_s,
+    ]);
     assert_eq!(st2.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&st2.stdout).lines().count(), 3); // state + checkpoint + end
+
+    let mut replacement: Vec<Value> = fs::read_to_string(&pi_file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    replacement.last_mut().unwrap()["message"]["content"][0]["text"] = json!("r".repeat(32_000));
+    write_jsonl(&pi_file, &replacement);
+    let changed = run_cli(&[
+        "stream",
+        "pi:pi-rich-77777777",
+        "--once",
+        "--cursor",
+        &cursor,
+        "--max-bytes",
+        "16384",
+        "--home",
+        &home_s,
+    ]);
+    assert_eq!(changed.status.code(), Some(0));
+    assert!(changed.stdout.len() <= 16384);
+    let changed: Vec<Value> = String::from_utf8_lossy(&changed.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(changed.iter().any(|record| record["type"] == "reset"));
+    assert_ne!(
+        changed.last().unwrap()["generation"],
+        st_lines.last().unwrap()["generation"]
+    );
+    assert_eq!(changed.last().unwrap()["reason"], "budget_reached");
 
     // 12. upgrade --dry-run --offline
     let up = run_cli(&["upgrade", "--dry-run", "--offline", "--compact"]);

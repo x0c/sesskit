@@ -95,7 +95,10 @@ impl Builder {
         let (known, parts) = usage::known_total(&refs);
         let (mut window_tokens, mut untimed) = (0i64, 0i64);
         let mut models: Vec<(Option<String>, i64)> = Vec::new();
-        for Contribution { tokens, ts, model } in parts {
+        for Contribution {
+            tokens, ts, model, ..
+        } in parts
+        {
             match ts {
                 Some(t) if window.contains(t) => {
                     window_tokens += tokens;

@@ -64,13 +64,17 @@ pub fn discover(home: &Path, start: f64) -> Vec<PathBuf> {
     let mut best: HashMap<String, (PathBuf, bool, f64)> = HashMap::new();
     for root in ROOT_NAMES {
         let brain = home.join(root).join("brain");
-        let Ok(entries) = std::fs::read_dir(&brain) else { continue };
+        let Ok(entries) = std::fs::read_dir(&brain) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let conv_dir = entry.path();
             if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
                 continue;
             }
-            let Some(cid) = entry.file_name().to_str().map(str::to_string) else { continue };
+            let Some(cid) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
             let logs = conv_dir.join(".system_generated").join("logs");
             let full = logs.join("transcript_full.jsonl");
             let slim = logs.join("transcript.jsonl");
@@ -81,7 +85,9 @@ pub fn discover(home: &Path, start: f64) -> Vec<PathBuf> {
             } else {
                 continue;
             };
-            let Some(file_mtime) = mtime(&chosen) else { continue };
+            let Some(file_mtime) = mtime(&chosen) else {
+                continue;
+            };
             if file_mtime < start {
                 continue;
             }
@@ -107,11 +113,20 @@ pub fn discover(home: &Path, start: f64) -> Vec<PathBuf> {
 }
 
 fn conv_id_and_root(path: &Path) -> Option<(String, Option<PathBuf>)> {
-    if let Some(logs_dir) = path.parent().filter(|p| p.file_name().is_some_and(|n| n == "logs")) {
-        if let Some(sys_dir) = logs_dir.parent().filter(|p| p.file_name().is_some_and(|n| n == ".system_generated")) {
+    if let Some(logs_dir) = path
+        .parent()
+        .filter(|p| p.file_name().is_some_and(|n| n == "logs"))
+    {
+        if let Some(sys_dir) = logs_dir
+            .parent()
+            .filter(|p| p.file_name().is_some_and(|n| n == ".system_generated"))
+        {
             if let Some(conv_dir) = sys_dir.parent() {
                 if let Some(cid) = conv_dir.file_name().and_then(|n| n.to_str()) {
-                    if let Some(brain_dir) = conv_dir.parent().filter(|p| p.file_name().is_some_and(|n| n == "brain")) {
+                    if let Some(brain_dir) = conv_dir
+                        .parent()
+                        .filter(|p| p.file_name().is_some_and(|n| n == "brain"))
+                    {
                         if let Some(root) = brain_dir.parent() {
                             return Some((cid.to_string(), Some(root.to_path_buf())));
                         }
@@ -233,9 +248,9 @@ pub fn read_summary_meta(root: &Path, cid: &str) -> SummaryMeta {
     }
 
     if !meta.is_subagent {
-        if let Ok(mut stmt) =
-            conn.prepare("SELECT parent_id FROM conversation_parents WHERE conversation_id = ?1 LIMIT 1")
-        {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT parent_id FROM conversation_parents WHERE conversation_id = ?1 LIMIT 1",
+        ) {
             if let Ok(parent_id) = stmt.query_row([cid], |row| row.get::<_, Option<String>>(0)) {
                 if parent_id.as_deref().is_some_and(|p| !p.trim().is_empty()) {
                     meta.is_subagent = true;
@@ -320,23 +335,50 @@ fn is_tool_row(kind: &str, source: Option<&str>) -> bool {
 }
 
 pub fn read(path: &Path, window: &Window) -> Option<SessionStats> {
+    read_builder(path, window, true).map(|builder| builder.finish(window))
+}
+
+pub fn read_observations(path: &Path) -> Option<Vec<Observation>> {
+    let window = Window {
+        start: 0.0,
+        end: f64::MAX,
+        full: true,
+    };
+    read_builder(path, &window, false).map(|builder| builder.observations)
+}
+
+fn read_builder(path: &Path, window: &Window, count_loops: bool) -> Option<Builder> {
     let (cid, root) = conv_id_and_root(path)?;
     let bytes = std::fs::read(path).ok()?;
     let mut b = Builder::new(Runtime::Antigravity, cid.clone());
     b.examined = bytes.len() as u64;
 
-    let meta = root.as_deref().map(|r| read_summary_meta(r, &cid)).unwrap_or_default();
+    let meta = root
+        .as_deref()
+        .map(|r| read_summary_meta(r, &cid))
+        .unwrap_or_default();
     b.cwd = meta.cwd;
 
     let mut rows: Vec<ParsedRow> = Vec::new();
     for (line_idx, line) in jsonl::lines(&bytes, 0).enumerate() {
-        let Some(entry) = jsonl::parse(line) else { continue };
-        let Some(obj) = entry.as_object() else { continue };
+        let Some(entry) = jsonl::parse(line) else {
+            continue;
+        };
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
         if !obj.contains_key("step_index") && !obj.contains_key("type") {
             continue;
         }
-        let kind = obj.get("type").and_then(Value::as_str).unwrap_or("").to_string();
-        let source = obj.get("source").and_then(Value::as_str).map(str::to_string);
+        let kind = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let source = obj
+            .get("source")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let step_index = obj.get("step_index").and_then(Value::as_i64);
         let ts = jsonl::parse_ts(obj.get("created_at"));
         let (user_prompt, model_selection) = if kind == "USER_INPUT" {
@@ -432,11 +474,11 @@ pub fn read(path: &Path, window: &Window) -> Option<SessionStats> {
         None
     };
 
-    if window.full {
+    if window.full && count_loops {
         b.loop_count = crate::loops::antigravity_from_bytes(&bytes).ok().flatten();
     }
 
-    Some(b.finish(window))
+    Some(b)
 }
 
 #[cfg(test)]
@@ -464,11 +506,7 @@ mod tests {
         }
     }
 
-    fn write_summaries_db(
-        root: &Path,
-        rows: &[(&str, &str, &str, i64)],
-        parents: &[(&str, &str)],
-    ) {
+    fn write_summaries_db(root: &Path, rows: &[(&str, &str, &str, i64)], parents: &[(&str, &str)]) {
         let conn = Connection::open(root.join("conversation_summaries.db")).unwrap();
         conn.execute_batch(
             "CREATE TABLE conversation_summaries (
@@ -500,7 +538,11 @@ mod tests {
     }
 
     fn write_transcript(root: &Path, cid: &str, name: &str, lines: &[&str]) -> PathBuf {
-        let dir = root.join("brain").join(cid).join(".system_generated").join("logs");
+        let dir = root
+            .join("brain")
+            .join(cid)
+            .join(".system_generated")
+            .join("logs");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name);
         std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
@@ -523,7 +565,12 @@ mod tests {
         let l3 = r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-10T10:00:15Z","input_tokens":2946,"cache_read_tokens":22439,"output_tokens":345,"content":"done"}"#;
         let l4 = r#"{"step_index":4,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","created_at":"2026-11-10T10:00:20Z","input_tokens":100,"cache_read_tokens":200,"output_tokens":50,"content":"compact"}"#;
         let l5 = r#"{"step_index":5,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-11-10T10:00:25Z","content":"ignored"}"#;
-        let tpath = write_transcript(&root, "conv-1", "transcript_full.jsonl", &[l0, l1, l2, l3, l4, l5]);
+        let tpath = write_transcript(
+            &root,
+            "conv-1",
+            "transcript_full.jsonl",
+            &[l0, l1, l2, l3, l4, l5],
+        );
 
         let window = Window {
             start: 1_700_000_000.0,
