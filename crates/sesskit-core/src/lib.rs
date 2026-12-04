@@ -13,6 +13,7 @@ pub mod models;
 pub mod parsers;
 pub mod paths;
 pub mod performance;
+pub mod relations;
 pub mod skills;
 pub mod stats;
 pub mod stream;

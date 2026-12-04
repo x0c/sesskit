@@ -14,6 +14,7 @@ use sesskit_core::commands::{
 use sesskit_core::describe::{describe_all, describe_command};
 use sesskit_core::models::ConversationMessage;
 use sesskit_core::performance::{run_performance, PerformanceQuery};
+use sesskit_core::relations::{read_relations, RELATIONS_SCHEMA};
 use sesskit_core::skills::{run_skills, SkillsQuery};
 use sesskit_core::stats::{build_stats_ledger, StatsGroupBy, StatsQuery};
 use sesskit_core::stream::{run_stream, stream_error_record, StreamQuery};
@@ -152,6 +153,7 @@ enum HistoryView {
     Conversation,
     Transcript,
     MessageEvidence,
+    Relations,
 }
 
 #[derive(Debug, Args)]
@@ -165,7 +167,7 @@ struct ReadHistoryArgs {
     /// Trusted native history path, as returned by list
     #[arg(long)]
     path: String,
-    /// Output plain messages, ordered transcript v1 events, or messages with source evidence
+    /// Choose conversation, transcript, message evidence, or session relations
     #[arg(long, value_enum, default_value = "conversation")]
     view: HistoryView,
     /// Return the first N transcript events
@@ -611,6 +613,16 @@ fn cmd_read_history(args: &ReadHistoryArgs) -> Result<(serde_json::Value, bool),
                 .map(ConversationMessage::into_cli_json)
                 .collect::<Vec<_>>();
             serde_json::json!({"messages": messages})
+        }
+        HistoryView::Relations => {
+            if args.limit_events.is_some() || args.include_errors {
+                return Err(ApiError::usage(
+                    "--view relations does not accept --limit-events or --include-errors",
+                ));
+            }
+            let relations = read_relations(&args.runtime, &args.id, &args.path)?;
+            serde_json::json!({"schema": RELATIONS_SCHEMA, "runtime": args.runtime, "id": args.id,
+                "count": relations.len(), "relations": relations})
         }
         HistoryView::MessageEvidence => {
             if args.limit_events.is_some() {

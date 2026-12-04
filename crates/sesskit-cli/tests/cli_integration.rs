@@ -283,6 +283,72 @@ fn codex_message_evidence_keeps_only_native_message_ids() {
 }
 
 #[test]
+fn read_relations_reports_direction_and_rejects_self_links() {
+    let dir = make_temp_home("relations");
+    let path = dir.join("history.jsonl");
+    write_jsonl(
+        &path,
+        &[
+            json!({"type":"custom","id":"c1","customType":"subagents:record","data":{"id":"child"}}),
+            json!({"type":"custom","id":"c2","customType":"subagents:record","data":{"id":"self"}}),
+            json!({"type":"custom","id":"c3","customType":"subagents:record","data":{"id":"child"}}),
+        ],
+    );
+    let read = |runtime: &str| {
+        let output = run_cli(&[
+            "read-history",
+            "--runtime",
+            runtime,
+            "--id",
+            "self",
+            "--path",
+            path.to_str().unwrap(),
+            "--view",
+            "relations",
+        ]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let data = read("pi");
+    assert_eq!(data["data"]["schema"], "sesskit.session-relations/v1");
+    assert_eq!(data["data"]["count"], 1);
+    assert_eq!(data["data"]["relations"][0]["target"], "child");
+    assert_eq!(data["data"]["relations"][0]["direction"], "child");
+    assert_eq!(
+        data["data"]["relations"][0]["evidence"]["record"],
+        "entry:c1"
+    );
+
+    write_jsonl(
+        &path,
+        &[
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Agent","input":{"text":"not a child ID"}}]}}),
+            json!({"type":"continued-in","continuedInSessionId":"next"}),
+        ],
+    );
+    let data = read("claude");
+    assert_eq!(data["data"]["count"], 2);
+    assert_eq!(data["data"]["relations"][0]["target"], "next");
+    assert_eq!(data["data"]["relations"][0]["direction"], "successor");
+    assert!(data["data"]["relations"][1]["target"].is_null());
+    assert_eq!(data["data"]["relations"][1]["direction"], "child");
+
+    write_jsonl(
+        &path,
+        &[json!({"type":"session_meta","payload":{"id":"self","source":{"subagent":{}}}})],
+    );
+    let data = read("codex");
+    assert_eq!(data["data"]["count"], 1);
+    assert_eq!(data["data"]["relations"][0]["direction"], "parent");
+    assert!(data["data"]["relations"][0]["target"].is_null());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn stats_usage_errors_and_empty_home() {
     for bad in [
         &["stats", "--by", "bogus"][..],

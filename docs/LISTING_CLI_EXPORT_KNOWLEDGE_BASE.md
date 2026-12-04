@@ -120,8 +120,13 @@ provenance ([schema](../schemas/message-evidence.v1.json)). Check the runtime's
 visible parts may share a native message ID; OpenCode v1 also exposes the
 native part ID. IDs are scoped to the exact history and source family, and
 missing IDs stay null. Snapshot sequence numbers are not stable IDs or
-continuation cursors. These views do not expose complete typed activity,
-relations, or native attachment.
+continuation cursors. `--view relations` reports one-hop session relationships
+and their native field/record evidence
+([schema](../schemas/session-relations.v1.json)). Query the runtime's
+`session_relations` flag. A null target represents observed linkage without
+a native target ID; neither an ID nor a launch record establishes that another
+session is currently readable. These views do not expose complete typed
+activity or native attachment.
 
 ### Export flow
 

@@ -22,6 +22,7 @@ pub struct RuntimeCapabilities {
     pub native_tool_result_status: bool,
     pub native_turn_boundaries: bool,
     pub subagent_linkage: bool,
+    pub session_relations: bool,
     pub usage_data: bool,
     pub performance_data: bool,
     pub compaction_markers: bool,
@@ -129,6 +130,7 @@ const HISTORY_CAPABILITIES: RuntimeCapabilities = RuntimeCapabilities {
     native_tool_result_status: false,
     native_turn_boundaries: false,
     subagent_linkage: false,
+    session_relations: false,
     usage_data: false,
     performance_data: false,
     compaction_markers: false,
@@ -144,6 +146,7 @@ pub const RUNTIMES: &[RuntimeDescriptor] = &[
         id: "claude",
         display_name: "Claude Code",
         capabilities: RuntimeCapabilities {
+            session_relations: true,
             native_tool_result_status: true,
             usage_data: true,
             performance_data: true,
@@ -155,6 +158,7 @@ pub const RUNTIMES: &[RuntimeDescriptor] = &[
         id: "codex",
         display_name: "Codex CLI",
         capabilities: RuntimeCapabilities {
+            session_relations: true,
             message_evidence: true,
             native_turn_boundaries: true,
             usage_data: true,
@@ -185,12 +189,16 @@ pub const RUNTIMES: &[RuntimeDescriptor] = &[
     RuntimeDescriptor {
         id: "cursor",
         display_name: "Cursor Agent",
-        capabilities: HISTORY_CAPABILITIES,
+        capabilities: RuntimeCapabilities {
+            session_relations: true,
+            ..HISTORY_CAPABILITIES
+        },
     },
     RuntimeDescriptor {
         id: "pi",
         display_name: "Pi",
         capabilities: RuntimeCapabilities {
+            session_relations: true,
             message_evidence: true,
             native_tool_result_status: true,
             usage_data: true,
@@ -226,7 +234,7 @@ pub fn describe_command(name: &str) -> Result<serde_json::Value, ApiError> {
             {"name": "--runtime", "required": true},
             {"name": "--id", "required": true},
             {"name": "--path", "required": true},
-            {"name": "--view", "choices": ["conversation", "transcript", "message-evidence"]},
+            {"name": "--view", "choices": ["conversation", "transcript", "message-evidence", "relations"]},
             {"name": "--limit-events", "requires_view": "transcript"},
         ])
     } else {

@@ -172,8 +172,18 @@ native message, and a terminal `turn_id` is never used as one. On twelve
 stable Codex histories, ordered text and timestamps matched the prior reader
 and 265 selected messages carried native IDs. The 25.3 MiB read median was
 28.67 → 28.75 ms across five alternating runs.
-This avoids a bulk port of
-dormant APIs or a new service whose cost only appears at deployment.
+Session relations are another independent view. Reuse the archived matching
+rules for Pi, Claude, Codex and Cursor, preserving the native field that makes
+the relation observable. Mark whether the target is a parent, child or
+successor; never infer a child ID from text or treat a task launch as proof of
+an existing child session. Keep target-less evidence and reject self-links.
+Do not resolve across directories or chase chains during this read. Real
+comparison matched the archived relation sets on 30 stable histories: 21
+links in ten Pi sessions, no links in ten Codex and ten Cursor sessions.
+Fixtures cover positive Codex, Claude and Cursor shapes, including Cursor
+metadata visible only in the WAL. There were no live Claude samples.
+This avoids a bulk port of dormant APIs or a new service whose cost only
+appears at deployment.
 
 ### Cross-runtime structure
 

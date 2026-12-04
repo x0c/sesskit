@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/x0c/sesskit/schemas/session-relations.v1.json",
+  "title": "SessKit native session relations",
+  "type": "object",
+  "required": ["schema", "runtime", "id", "count", "relations"],
+  "properties": {
+    "schema": {"const": "sesskit.session-relations/v1"},
+    "runtime": {"type": "string"},
+    "id": {"type": "string", "minLength": 1},
+    "count": {"type": "integer", "minimum": 0},
+    "relations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["kind", "direction", "target", "evidence"],
+        "properties": {
+          "kind": {"enum": ["subagent", "continuation"]},
+          "direction": {"enum": ["parent", "child", "successor"], "description": "The target's role relative to the selected history."},
+          "target": {"type": ["string", "null"], "description": "Native target ID when observed; no existence check is implied."},
+          "evidence": {
+            "type": "object",
+            "required": ["origin", "field", "record"],
+            "properties": {"origin": {"const": "native"}, "field": {"type": "string"}, "record": {"type": "string"}}
+          }
+        }
+      }
+    }
+  }
+}

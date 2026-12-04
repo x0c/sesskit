@@ -37,6 +37,10 @@ const CLAUDE: Fields = &[
         ]),
     ),
 ];
+const CLAUDE_RELATIONS: Fields = &[(
+    "message",
+    Nested(&[("content", Nested(&[("type", Raw), ("name", Raw)]))]),
+)];
 const CODEX: Fields = &[
     ("type", Raw),
     ("timestamp", Raw),
@@ -180,6 +184,7 @@ fn fields(profile: &str) -> Option<Fields> {
     match profile {
         "claude_excerpt" => Some(CLAUDE),
         "codex_excerpt" => Some(CODEX),
+        "claude_relations" => Some(CLAUDE_RELATIONS),
         "opencode_list" => Some(OPENCODE),
         "opencode_history" => Some(OPENCODE_HISTORY),
         "opencode_history_part" => Some(OPENCODE_HISTORY_PART),
