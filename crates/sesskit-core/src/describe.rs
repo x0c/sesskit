@@ -14,6 +14,7 @@ pub struct CommandSummary {
 #[derive(Debug, Clone, Serialize)]
 pub struct RuntimeCapabilities {
     pub typed_activity: bool,
+    pub activity_snapshot: bool,
     pub incremental_reading: bool,
     /// The CLI can observe changes to persisted history (including snapshot-based follow).
     pub history_follow: bool,
@@ -123,6 +124,7 @@ pub const COMMANDS: &[CommandSummary] = &[
 // catalogue. History follow does not implement the typed activity reader.
 const HISTORY_CAPABILITIES: RuntimeCapabilities = RuntimeCapabilities {
     typed_activity: false,
+    activity_snapshot: false,
     incremental_reading: false,
     history_follow: true,
     structured_questions: false,
@@ -146,6 +148,7 @@ pub const RUNTIMES: &[RuntimeDescriptor] = &[
         id: "claude",
         display_name: "Claude Code",
         capabilities: RuntimeCapabilities {
+            activity_snapshot: true,
             message_evidence: true,
             session_relations: true,
             native_tool_result_status: true,
@@ -159,6 +162,7 @@ pub const RUNTIMES: &[RuntimeDescriptor] = &[
         id: "codex",
         display_name: "Codex CLI",
         capabilities: RuntimeCapabilities {
+            activity_snapshot: true,
             session_relations: true,
             message_evidence: true,
             native_turn_boundaries: true,
@@ -171,6 +175,7 @@ pub const RUNTIMES: &[RuntimeDescriptor] = &[
         id: "opencode",
         display_name: "OpenCode",
         capabilities: RuntimeCapabilities {
+            activity_snapshot: true,
             message_evidence: true,
             native_tool_result_status: true,
             usage_data: true,
@@ -191,6 +196,7 @@ pub const RUNTIMES: &[RuntimeDescriptor] = &[
         id: "cursor",
         display_name: "Cursor Agent",
         capabilities: RuntimeCapabilities {
+            activity_snapshot: true,
             message_evidence: true,
             session_relations: true,
             ..HISTORY_CAPABILITIES
@@ -200,6 +206,7 @@ pub const RUNTIMES: &[RuntimeDescriptor] = &[
         id: "pi",
         display_name: "Pi",
         capabilities: RuntimeCapabilities {
+            activity_snapshot: true,
             session_relations: true,
             message_evidence: true,
             native_tool_result_status: true,
@@ -212,6 +219,7 @@ pub const RUNTIMES: &[RuntimeDescriptor] = &[
         id: "antigravity",
         display_name: "Antigravity",
         capabilities: RuntimeCapabilities {
+            activity_snapshot: true,
             usage_data: true,
             conversation_include_errors: true,
             ..HISTORY_CAPABILITIES
@@ -236,7 +244,7 @@ pub fn describe_command(name: &str) -> Result<serde_json::Value, ApiError> {
             {"name": "--runtime", "required": true},
             {"name": "--id", "required": true},
             {"name": "--path", "required": true},
-            {"name": "--view", "choices": ["conversation", "transcript", "message-evidence", "relations"]},
+            {"name": "--view", "choices": ["conversation", "transcript", "message-evidence", "relations", "activity"]},
             {"name": "--limit-events", "requires_view": "transcript"},
         ])
     } else {

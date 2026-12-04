@@ -201,9 +201,20 @@ invalidates a previously recorded baseline even if the buffered event list is
 empty. Verify cold start, append, resumed cursor, rewrite, and mixed inputs;
 also verify structured interaction and error evidence plus preserved tool
 correlation. The current message, relation and stream views don't substitute
-for this revision contract. Hosts keep their own marker and notification
-policy. Use the archived reader and the installed public consumer's
-correlation tests as independent oracles before switching the default.
+for this revision contract. The activity snapshot implementation
+(`sesskit.activity/v1`) covers all six controlled runtimes (`codex`, `claude`,
+`pi`, `opencode`, `cursor`, and `antigravity`; `kimi` remains `unsupported` by
+scope): Codex reuses the rollout row decoder with native turn boundaries, links,
+and lifecycle records; Claude, Pi, Antigravity, OpenCode, and Cursor project
+ordered typed events, native stop reasons, tool-result outcomes, structured
+errors, per-message usage, pending question interactions, and
+native-versus-inferred turn outcomes from committed JSONL prefixes or read-only
+WAL-visible SQLite transactions. Advertise the `activity_snapshot` capability
+until native incremental cursors land. A returned revision identifies a
+snapshot, not a resume cursor. No host namespace or run marker enters the core.
+Hosts keep their own marker and notification policy. Use the archived reader and
+the installed public consumer's correlation tests as independent oracles before
+switching the default.
 
 This avoids a bulk port of dormant APIs or a new service whose cost only
 appears at deployment.

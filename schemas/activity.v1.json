@@ -1,0 +1,130 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/x0c/sesskit/schemas/activity.v1.json",
+  "title": "SessKit activity snapshot",
+  "type": "object",
+  "required": ["schema", "runtime", "id", "state", "revision", "events", "turns"],
+  "properties": {
+    "schema": {"const": "sesskit.activity/v1"},
+    "runtime": {"type": "string"},
+    "id": {"type": "string", "minLength": 1},
+    "state": {"enum": ["available", "empty"]},
+    "revision": {"type": "string", "minLength": 1, "description": "Opaque snapshot fingerprint, not an incremental cursor."},
+    "events": {"type": "array", "items": {"$ref": "#/$defs/event"}},
+    "turns": {"type": "array", "items": {"$ref": "#/$defs/turn"}}
+  },
+  "$defs": {
+    "evidence": {
+      "type": "object",
+      "required": ["origin", "record", "field"],
+      "properties": {
+        "origin": {"enum": ["native", "inferred", "unknown"]},
+        "record": {"type": ["string", "null"]},
+        "field": {"type": "string"}
+      }
+    },
+    "outcome": {
+      "type": "object",
+      "required": ["status", "evidence", "stop_reason", "error"],
+      "properties": {
+        "status": {"enum": ["in_progress", "awaiting_input", "completed", "failed", "interrupted", "rejected", "unknown"]},
+        "evidence": {"$ref": "#/$defs/evidence"},
+        "stop_reason": {"type": ["string", "null"]},
+        "error": {
+          "type": ["object", "null"],
+          "properties": {"message": {"type": ["string", "null"]}, "code": {"type": ["string", "null"]}}
+        }
+      }
+    },
+    "event_error": {
+      "type": "object",
+      "required": ["kind", "message", "evidence"],
+      "properties": {
+        "kind": {
+          "enum": [
+            "rate_limited",
+            "quota_exhausted",
+            "auth",
+            "context_length",
+            "provider_overloaded",
+            "provider_error",
+            "policy_blocked",
+            "tool_error",
+            "user_interrupt",
+            "timeout",
+            "runtime_crash",
+            "unknown"
+          ]
+        },
+        "message": {"type": "string"},
+        "code": {"type": ["string", "null"]},
+        "evidence": {"$ref": "#/$defs/evidence"}
+      }
+    },
+    "tool_result": {
+      "type": "object",
+      "required": ["status", "evidence"],
+      "properties": {
+        "status": {"enum": ["ok", "error"]},
+        "evidence": {"$ref": "#/$defs/evidence"}
+      }
+    },
+    "usage": {
+      "type": "object",
+      "required": ["evidence"],
+      "properties": {
+        "model": {"type": ["string", "null"]},
+        "input_tokens": {"type": ["integer", "null"], "minimum": 0},
+        "output_tokens": {"type": ["integer", "null"], "minimum": 0},
+        "cache_read_tokens": {"type": ["integer", "null"], "minimum": 0},
+        "cache_write_tokens": {"type": ["integer", "null"], "minimum": 0},
+        "evidence": {"$ref": "#/$defs/evidence"}
+      }
+    },
+    "interaction": {
+      "type": "object",
+      "required": ["purpose", "resolution", "evidence"],
+      "properties": {
+        "purpose": {"enum": ["question", "permission", "plan_approval", "elicitation_form", "elicitation_url"]},
+        "resolution": {"enum": ["pending", "answered", "approved", "denied", "declined", "dismissed", "expired", "unknown"]},
+        "request_id": {"type": ["string", "null"]},
+        "evidence": {"$ref": "#/$defs/evidence"}
+      }
+    },
+    "turn": {
+      "type": "object",
+      "required": ["turn_id", "start_seq", "end_seq", "outcome"],
+      "properties": {
+        "turn_id": {"type": ["string", "null"]},
+        "start_seq": {"type": "integer", "minimum": 1},
+        "end_seq": {"type": "integer", "minimum": 1},
+        "outcome": {"$ref": "#/$defs/outcome"}
+      }
+    },
+    "event": {
+      "type": "object",
+      "required": ["seq", "type", "ts", "origin", "turn_id", "message_id", "evidence"],
+      "properties": {
+        "seq": {"type": "integer", "minimum": 1},
+        "type": {"enum": ["user_message", "assistant_message", "thinking", "tool_call", "tool_result", "turn_start", "turn_end"]},
+        "ts": {"type": ["number", "null"]},
+        "turn_id": {"type": ["string", "null"]},
+        "message_id": {"type": ["string", "null"]},
+        "origin": {"enum": ["human", "injected", "system", "unknown", null]},
+        "evidence": {"$ref": "#/$defs/evidence"},
+        "text": {"type": "string"},
+        "name": {"type": "string"},
+        "call_id": {"type": "string"},
+        "stop_reason": {"type": "string"},
+        "raw_input": {},
+        "raw_output": {},
+        "result": {"$ref": "#/$defs/tool_result"},
+        "error": {"$ref": "#/$defs/event_error"},
+        "usage": {"$ref": "#/$defs/usage"},
+        "interaction": {"$ref": "#/$defs/interaction"},
+        "terminal": {"$ref": "#/$defs/outcome"},
+        "turn_link": {"enum": ["attached", "unassigned"]}
+      }
+    }
+  }
+}

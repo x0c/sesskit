@@ -408,84 +408,111 @@ fn append_codex_events(bytes: &[u8], sink: &mut Sink, mut turn: Option<&mut Turn
         } else {
             sesskit_stats::projection::listing_value(line, "codex_summary")
         };
-        let Some(entry) = parsed else {
-            continue;
-        };
-        let Some(payload) = entry.get("payload").and_then(Value::as_object) else {
-            continue;
-        };
-        let ts = parse_json_timestamp(entry.get("timestamp"));
-        let et = entry.get("type").and_then(Value::as_str).unwrap_or("");
-        let pt = payload.get("type").and_then(Value::as_str).unwrap_or("");
-        let text = crate::parsers::codex::user_message_text(&entry);
-        if !text.is_empty() {
-            if let Some(turn) = turn.as_deref_mut() {
-                turn.observe(&entry, true, false);
-            }
-            sink.push_distinct_text("user_message", ts, text);
-            continue;
+        if let Some(entry) = parsed {
+            emit_codex_row(&entry, sink, turn.as_deref_mut());
         }
-        let text = crate::parsers::codex::assistant_message_text(&entry);
-        if let Some(turn) = turn.as_deref_mut() {
-            turn.observe(&entry, false, !text.is_empty());
-        }
-        if !text.is_empty() {
-            sink.push_distinct_text("assistant_message", ts, text);
-            continue;
-        }
-        match (et, pt) {
-            ("event_msg", "task_complete") => {
-                if let Some(error) =
-                    crate::parsers::codex::task_complete_error_text(&entry["payload"])
-                {
-                    sink.push_text("assistant_message", ts, error);
-                } else if let Some(text) = payload.get("last_agent_message").and_then(Value::as_str)
-                {
-                    sink.push_distinct_text("assistant_message", ts, text.to_owned());
-                }
+    }
+}
+
+fn emit_codex_row(entry: &Value, sink: &mut Sink, turn: Option<&mut TurnState>) {
+    let Some(payload) = entry.get("payload").and_then(Value::as_object) else {
+        return;
+    };
+    let ts = parse_json_timestamp(entry.get("timestamp"));
+    let et = entry.get("type").and_then(Value::as_str).unwrap_or("");
+    let pt = payload.get("type").and_then(Value::as_str).unwrap_or("");
+    let user = crate::parsers::codex::user_message_text(entry);
+    let assistant = if user.is_empty() {
+        crate::parsers::codex::assistant_message_text(entry)
+    } else {
+        String::new()
+    };
+    if let Some(turn) = turn {
+        turn.observe(entry, !user.is_empty(), !assistant.is_empty());
+    }
+    if !user.is_empty() {
+        sink.push_distinct_text("user_message", ts, user);
+        return;
+    }
+    if !assistant.is_empty() {
+        sink.push_distinct_text("assistant_message", ts, assistant);
+        return;
+    }
+    match (et, pt) {
+        ("event_msg", "task_complete") => {
+            if let Some(error) = crate::parsers::codex::task_complete_error_text(&entry["payload"])
+            {
+                sink.push_text("assistant_message", ts, error);
+            } else if let Some(text) = payload.get("last_agent_message").and_then(Value::as_str) {
+                sink.push_distinct_text("assistant_message", ts, text.to_owned());
             }
-            ("event_msg", "error" | "turn_aborted") => {
-                if let Some(error) = payload
-                    .get("message")
-                    .or_else(|| payload.get("reason"))
-                    .and_then(Value::as_str)
-                {
-                    sink.push_text("assistant_message", ts, error.to_owned());
-                }
+        }
+        ("event_msg", "error" | "turn_aborted") => {
+            if let Some(error) = payload
+                .get("message")
+                .or_else(|| payload.get("reason"))
+                .and_then(Value::as_str)
+            {
+                sink.push_text("assistant_message", ts, error.to_owned());
             }
-            ("response_item", "reasoning") => {
-                if let Some(summary) = payload.get("summary").and_then(Value::as_array) {
-                    for s in summary {
-                        if let Some(t) = s.get("text").and_then(Value::as_str) {
-                            sink.push_text("thinking", ts, t.to_string());
-                        }
+        }
+        ("response_item", "reasoning") => {
+            if let Some(summary) = payload.get("summary").and_then(Value::as_array) {
+                for s in summary {
+                    if let Some(t) = s.get("text").and_then(Value::as_str) {
+                        sink.push_text("thinking", ts, t.to_string());
                     }
                 }
             }
-            ("response_item", "function_call" | "custom_tool_call") => {
-                let name = payload
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool")
-                    .to_string();
-                let id = payload
-                    .get("call_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let input = payload
-                    .get("arguments")
-                    .or_else(|| payload.get("input"))
-                    .cloned();
-                sink.push_tool_call(ts, id, name, input);
-            }
-            ("response_item", "function_call_output" | "custom_tool_call_output") => {
-                let call_id = payload
-                    .get("call_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                sink.push_tool_result(ts, call_id, None, sink.output(payload.get("output")));
-            }
-            _ => {}
+        }
+        ("response_item", "function_call" | "custom_tool_call") => {
+            let name = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_string();
+            let id = payload
+                .get("call_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let input = payload
+                .get("arguments")
+                .or_else(|| payload.get("input"))
+                .cloned();
+            sink.push_tool_call(ts, id, name, input);
+        }
+        ("response_item", "function_call_output" | "custom_tool_call_output") => {
+            let call_id = payload
+                .get("call_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            sink.push_tool_result(ts, call_id, None, sink.output(payload.get("output")));
+        }
+        _ => {}
+    }
+}
+
+/// Materialize the same transcript atoms, retaining their originating row.
+/// Native turn boundaries reset text deduplication in the activity view only.
+pub(crate) fn visit_codex_rows(
+    committed: &[u8],
+    mut visit: impl FnMut(usize, &Value, Vec<TranscriptEvent>) -> bool,
+) {
+    let mut sink = Sink::new(true);
+    for (i, raw) in committed.split(|&b| b == b'\n').enumerate() {
+        let Some(entry) = jsonl::parse(raw) else {
+            continue;
+        };
+        if crate::parsers::codex::turn::is_start(&entry) {
+            sink.previous = None;
+        }
+        emit_codex_row(&entry, &mut sink, None);
+        let events = std::mem::take(&mut sink.events);
+        let last = events
+            .last()
+            .map(|last| (last.event_type.to_owned(), last.text.clone()));
+        if visit(i + 1, &entry, events) && last.is_some() {
+            sink.previous = last;
         }
     }
 }

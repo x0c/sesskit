@@ -44,14 +44,14 @@ impl TurnState {
                 self.turn_id = id.map(str::to_owned);
                 self.bound_turn = id.is_some();
             }
-        } else if let Some(kind @ ("task_complete" | "turn_aborted" | "error")) = native {
+        } else if matches!(native, Some("task_complete" | "turn_aborted" | "error")) {
             if self.bound_turn && self.other_turn(id) {
                 return false;
             }
             if let Some(id) = id {
                 self.turn_id = Some(id.to_owned());
             }
-            self.status = if kind == "task_complete" && !has_error(payload.get("error")) {
+            self.status = if terminal_kind(entry) == Some("completed") {
                 Status::Completed
             } else {
                 Status::Aborted
@@ -97,6 +97,27 @@ impl TurnState {
             outcome["turn_id"] = id.as_str().into();
         }
         outcome
+    }
+}
+
+pub(crate) fn is_start(entry: &Value) -> bool {
+    entry["type"] == "event_msg"
+        && matches!(
+            entry["payload"]["type"].as_str(),
+            Some("task_started" | "turn_started")
+        )
+}
+
+pub(crate) fn terminal_kind(entry: &Value) -> Option<&'static str> {
+    if entry["type"] != "event_msg" {
+        return None;
+    }
+    let payload = &entry["payload"];
+    match payload["type"].as_str()? {
+        "task_complete" if !has_error(payload.get("error")) => Some("completed"),
+        "task_complete" | "error" => Some("failed"),
+        "turn_aborted" => Some("interrupted"),
+        _ => None,
     }
 }
 

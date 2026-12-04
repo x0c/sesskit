@@ -29,6 +29,7 @@ Exit codes: `0` ok, `1` error, `2` usage, `3` not found, `5` ambiguous.
 | `schemas/message-stream.v1.json` | Ordered message observations, mode/reset/upsert/checkpoint/end records |
 | `schemas/message-evidence.v1.json` | Visible messages with native provenance, ordered within a read snapshot |
 | `schemas/session-relations.v1.json` | One-hop session relationships with direction and native evidence |
+| `schemas/activity.v1.json` | Versioned activity snapshot with ordered events and native turn evidence |
 
 Root `schemas/` is authoritative for active Rust builds. The archived `v0.3.19`
 Python source and wheels retain their matching bundled schema copies; new Rust

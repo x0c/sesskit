@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use sesskit_core::activity::{read_message_evidence, MESSAGE_EVIDENCE_SCHEMA};
+use sesskit_core::activity::{read_activity, read_message_evidence, MESSAGE_EVIDENCE_SCHEMA};
 use sesskit_core::commands::{
     read_history, run_export, run_list, run_search, run_show, ExportQuery, ListQuery, SearchQuery,
     ShowQuery,
@@ -154,6 +154,7 @@ enum HistoryView {
     Transcript,
     MessageEvidence,
     Relations,
+    Activity,
 }
 
 #[derive(Debug, Args)]
@@ -167,7 +168,7 @@ struct ReadHistoryArgs {
     /// Trusted native history path, as returned by list
     #[arg(long)]
     path: String,
-    /// Choose conversation, transcript, message evidence, or session relations
+    /// Choose conversation, transcript, message evidence, session relations, or activity
     #[arg(long, value_enum, default_value = "conversation")]
     view: HistoryView,
     /// Return the first N transcript events
@@ -613,6 +614,17 @@ fn cmd_read_history(args: &ReadHistoryArgs) -> Result<(serde_json::Value, bool),
                 .map(ConversationMessage::into_cli_json)
                 .collect::<Vec<_>>();
             serde_json::json!({"messages": messages})
+        }
+        HistoryView::Activity => {
+            if args.limit_events.is_some() || args.include_errors {
+                return Err(ApiError::usage(
+                    "--view activity does not accept --limit-events or --include-errors",
+                ));
+            }
+            let snapshot =
+                read_activity(&args.runtime, &args.id, std::path::Path::new(&args.path))?;
+            serde_json::to_value(snapshot)
+                .map_err(|e| ApiError::new("serialization_failed", e.to_string(), EXIT_ERROR))?
         }
         HistoryView::Relations => {
             if args.limit_events.is_some() || args.include_errors {

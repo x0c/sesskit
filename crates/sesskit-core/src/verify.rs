@@ -176,8 +176,20 @@ pub fn run_verify(q: &VerifyQuery) -> Result<(serde_json::Value, bool), ApiError
             let before = history_signature(path);
             let messages = parser.load_conversation(session, true);
             let events = load_event_summary(session);
-            if before != history_signature(path) {
+            let activity = (session.source != "kimi")
+                .then(|| crate::activity::read_activity(&session.source, &session.id, path));
+            if before != history_signature(path)
+                || activity.as_ref().is_some_and(|r| {
+                    r.as_ref()
+                        .err()
+                        .is_some_and(|e| e.code == "history_changed")
+                })
+            {
                 return Check::Inconclusive;
+            }
+            let activity_ok = activity.is_none_or(|r| r.is_ok_and(|snap| snap.invariants_hold()));
+            if !activity_ok {
+                return Check::Unreadable;
             }
             match (messages, events) {
                 (Ok(messages), Ok(events)) => Check::Loaded {

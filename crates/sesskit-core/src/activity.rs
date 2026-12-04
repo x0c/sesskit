@@ -6,6 +6,9 @@ use serde_json::Value;
 
 use crate::models::ConversationMessage;
 
+mod snapshot;
+pub use snapshot::{read_activity, ActivitySnapshot, ACTIVITY_SCHEMA};
+
 pub(crate) struct Event<'a> {
     pub timestamp: Option<f64>,
     pub kind: Kind<'a>,

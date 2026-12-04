@@ -126,8 +126,19 @@ and their native field/record evidence
 ([schema](../schemas/session-relations.v1.json)). Query the runtime's
 `session_relations` flag. A null target represents observed linkage without
 a native target ID; neither an ID nor a launch record establishes that another
-session is currently readable. These views do not expose complete typed
-activity or native attachment.
+session is currently readable. `--view activity` exposes the
+[activity snapshot](../schemas/activity.v1.json) for runtimes advertising
+`activity_snapshot` (`codex`, `claude`, `pi`, `opencode`, `cursor`, and
+`antigravity`; `kimi` returns `unsupported`). It includes the ordered text,
+thinking, and tool records, native stop reasons, terminal/event errors, native
+usage observations, pending question interactions, Codex start/end lifecycle
+markers, and inclusive turn ranges in one committed revision. Transport and
+terminal events with missing/conflicting turn identity remain unassigned;
+consumers must not attribute them from proximity alone. Unknown tool-result
+status stays unknown. The `revision` fingerprint compares snapshots rather than
+serving as a restart cursor; stateful pollers verify prefix continuity to
+detect history replacement. This projection does not promise paged reads or
+native live attachment.
 
 ### Export flow
 

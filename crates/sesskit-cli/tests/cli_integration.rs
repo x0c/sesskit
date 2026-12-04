@@ -88,6 +88,14 @@ fn version_and_describe_contracts() {
     assert_eq!(by_id("cursor")["message_evidence"], true);
     assert_eq!(by_id("claude")["message_evidence"], true);
     assert_eq!(by_id("kimi")["message_evidence"], false);
+    for rt in ["claude", "codex", "opencode", "cursor", "pi", "antigravity"] {
+        assert_eq!(
+            by_id(rt)["activity_snapshot"],
+            true,
+            "{rt} activity_snapshot"
+        );
+    }
+    assert_eq!(by_id("kimi")["activity_snapshot"], false);
 
     let dunknown = run_cli(&["describe", "does-not-exist"]);
     assert_eq!(dunknown.status.code(), Some(3));
@@ -402,6 +410,231 @@ fn read_relations_reports_direction_and_rejects_self_links() {
     assert_eq!(data["data"]["count"], 1);
     assert_eq!(data["data"]["relations"][0]["direction"], "parent");
     assert!(data["data"]["relations"][0]["target"].is_null());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn codex_activity_snapshot_keeps_native_terminal_and_turn_ownership() {
+    let dir = make_temp_home("codex-activity");
+    let path = dir.join("history.jsonl");
+    let event = |payload: Value| json!({"type":"event_msg","payload":payload});
+    write_jsonl(
+        &path,
+        &[
+            event(json!({"type":"task_started","turn_id":"old"})),
+            event(json!({"type":"user_message","message":"Repeated"})),
+            event(
+                json!({"type":"task_complete","turn_id":"old","last_agent_message":"Earlier answer"}),
+            ),
+            event(json!({"type":"task_started","turn_id":"new"})),
+            event(json!({"type":"user_message","message":"Repeated"})),
+            event(
+                json!({"type":"task_complete","turn_id":"old","last_agent_message":"Do not attach to the new turn"}),
+            ),
+            json!({"type":"response_item","payload":{"type":"function_call","call_id":"call-1","name":"read","arguments":{"path":"fixture"}}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"call-1","output":"fixture result"}}),
+            event(json!({"type":"task_complete","turn_id":"new","error":{"code":"provider"}})),
+            event(json!({"type":"task_started","turn_id":"tail"})),
+        ],
+    );
+    let last = event(json!({"type":"turn_aborted","turn_id":"tail","reason":"interrupted"}));
+    let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    write!(writer, "{last}").unwrap();
+    let args = [
+        "read-history",
+        "--runtime",
+        "codex",
+        "--id",
+        "session-id",
+        "--path",
+        path.to_str().unwrap(),
+        "--view",
+        "activity",
+        "--compact",
+    ];
+    let read = || {
+        let out = run_cli(&args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let envelope: Value = serde_json::from_slice(&out.stdout).unwrap();
+        envelope["data"].clone()
+    };
+    let initial = read();
+    assert_eq!(initial["schema"], "sesskit.activity/v1");
+    assert_eq!(initial["turns"][0]["outcome"]["status"], "completed");
+    assert_eq!(initial["turns"][1]["outcome"]["status"], "failed");
+    assert_eq!(initial["turns"][1]["outcome"]["error"]["code"], "provider");
+    assert_eq!(initial["turns"][2]["outcome"]["status"], "in_progress");
+    let events = initial["events"].as_array().unwrap();
+    let users: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "user_message")
+        .collect();
+    assert_eq!(users.len(), 2);
+    assert_eq!(users[0]["turn_id"], "old");
+    assert_eq!(users[1]["turn_id"], "new");
+    assert!(events.iter().any(|e| e["type"] == "turn_end"
+        && e["turn_id"] == "old"
+        && e["turn_link"] == "unassigned"));
+    assert!(!events
+        .iter()
+        .any(|e| e["text"] == "Do not attach to the new turn"));
+    assert!(events
+        .iter()
+        .any(|e| e["type"] == "tool_result" && e["call_id"] == "call-1" && e["turn_id"] == "new"));
+    assert_eq!(read(), initial);
+    writeln!(writer).unwrap();
+    let finished = read();
+    assert_ne!(finished["revision"], initial["revision"]);
+    assert_eq!(finished["turns"][2]["outcome"]["status"], "interrupted");
+    assert_eq!(
+        finished["turns"][2]["outcome"]["stop_reason"],
+        "interrupted"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn activity_snapshots_across_controlled_runtimes() {
+    let dir = make_temp_home("multi-activity");
+    let read_act = |runtime: &str, id: &str, path: &Path| -> Value {
+        let out = run_cli(&[
+            "read-history",
+            "--runtime",
+            runtime,
+            "--id",
+            id,
+            "--path",
+            path.to_str().unwrap(),
+            "--view",
+            "activity",
+            "--compact",
+        ]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["data"].clone()
+    };
+
+    // Claude: question pending -> answered, usage, end_turn, then interrupted second turn
+    let claude_path = dir.join("claude.jsonl");
+    write_jsonl(
+        &claude_path,
+        &[
+            json!({"type":"user","message":{"id":"u1","role":"user","content":"Check [session-control run=run_1111 message=initial]"}}),
+            json!({"type":"assistant","message":{"id":"a1","model":"claude-sonnet-4-5","stop_reason":"tool_use","usage":{"input_tokens":80,"output_tokens":20,"cache_read_input_tokens":5},"content":[{"type":"tool_use","id":"q_1","name":"AskUserQuestion","input":{"questions":[]}}]}}),
+        ],
+    );
+    let claude_wait = read_act("claude", "sess-claude", &claude_path);
+    assert_eq!(
+        claude_wait["turns"][0]["outcome"]["status"],
+        "awaiting_input"
+    );
+    assert_eq!(
+        claude_wait["events"][1]["interaction"]["resolution"],
+        "pending"
+    );
+    assert_eq!(claude_wait["events"][1]["usage"]["input_tokens"], 80);
+
+    write_jsonl(
+        &claude_path,
+        &[
+            json!({"type":"user","message":{"id":"u1","role":"user","content":"Check [session-control run=run_1111 message=initial]"}}),
+            json!({"type":"assistant","message":{"id":"a1","model":"claude-sonnet-4-5","stop_reason":"tool_use","usage":{"input_tokens":80,"output_tokens":20},"content":[{"type":"tool_use","id":"q_1","name":"AskUserQuestion","input":{"questions":[]}}]}}),
+            json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"q_1","content":"Option A"}]}}),
+            json!({"type":"assistant","message":{"id":"a2","model":"claude-sonnet-4-5","stop_reason":"end_turn","usage":{"input_tokens":90,"output_tokens":15},"content":[{"type":"text","text":"Done A"}]}}),
+            json!({"type":"user","message":{"id":"u2","role":"user","content":"Second turn"}}),
+            json!({"type":"user","message":{"role":"user","content":"[Request interrupted by user]"}}),
+        ],
+    );
+    let claude_done = read_act("claude", "sess-claude", &claude_path);
+    assert_eq!(claude_done["turns"].as_array().unwrap().len(), 2);
+    assert_eq!(claude_done["turns"][0]["outcome"]["status"], "completed");
+    assert_eq!(
+        claude_done["turns"][0]["outcome"]["stop_reason"],
+        "end_turn"
+    );
+    assert_eq!(
+        claude_done["turns"][0]["outcome"]["evidence"]["origin"],
+        "native"
+    );
+    assert_eq!(
+        claude_done["events"][1]["interaction"]["resolution"],
+        "answered"
+    );
+    assert_eq!(claude_done["turns"][1]["outcome"]["status"], "interrupted");
+
+    // Pi: active branch selection, usage, toolResult, native stopReason
+    let pi_path = dir.join("pi.jsonl");
+    write_jsonl(
+        &pi_path,
+        &[
+            json!({"type":"session","id":"pi-1","cwd":"/tmp"}),
+            json!({"type":"message","id":"m1","parentId":null,"message":{"role":"user","content":"Run pi"}}),
+            json!({"type":"message","id":"m_dead","parentId":"m1","message":{"role":"assistant","stopReason":"error","errorMessage":"Dead branch"}}),
+            json!({"type":"message","id":"m2","parentId":"m1","message":{"role":"assistant","model":"claude-opus-4-6","stopReason":"stop","usage":{"input":50,"output":12},"content":[{"type":"text","text":"Live branch reply"}]}}),
+        ],
+    );
+    let pi_snap = read_act("pi", "pi-1", &pi_path);
+    assert_eq!(pi_snap["turns"][0]["outcome"]["status"], "completed");
+    assert_eq!(pi_snap["turns"][0]["outcome"]["stop_reason"], "stop");
+    assert_eq!(pi_snap["events"][1]["text"], "Live branch reply");
+    assert_eq!(pi_snap["events"][1]["usage"]["model"], "claude-opus-4-6");
+
+    // Antigravity: mid-turn tool step -> final PLANNER_RESPONSE DONE
+    let ag_path = dir.join("ag.jsonl");
+    write_jsonl(
+        &ag_path,
+        &[
+            json!({"step_index":1,"type":"USER_INPUT","content":"<USER_REQUEST>Build feature</USER_REQUEST>"}),
+            json!({"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"id":"tc1","name":"run_command","args":{"cmd":"echo hi"}}]}),
+            json!({"step_index":3,"type":"RUN_COMMAND","status":"DONE","content":"hi"}),
+            json!({"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","response":"Feature built"}),
+        ],
+    );
+    let ag_snap = read_act("antigravity", "ag-1", &ag_path);
+    assert_eq!(ag_snap["turns"][0]["outcome"]["status"], "completed");
+    assert_eq!(
+        ag_snap["turns"][0]["outcome"]["evidence"]["origin"],
+        "native"
+    );
+    assert_eq!(ag_snap["events"][2]["result"]["status"], "ok");
+
+    // Cursor prompt_history fallback: trailing user prompt stays in_progress (inferred)
+    let cur_dir = dir.join("cursor_fallback");
+    fs::create_dir_all(&cur_dir).unwrap();
+    fs::write(
+        cur_dir.join("prompt_history.json"),
+        r#"["Second prompt", "First prompt"]"#,
+    )
+    .unwrap();
+    let cur_snap = read_act("cursor", "cur-fb", &cur_dir);
+    assert_eq!(cur_snap["turns"].as_array().unwrap().len(), 2);
+    assert_eq!(cur_snap["turns"][0]["outcome"]["status"], "unknown");
+    assert_eq!(cur_snap["turns"][1]["outcome"]["status"], "in_progress");
+
+    // Kimi remains explicitly unsupported
+    let kimi_out = run_cli(&[
+        "read-history",
+        "--runtime",
+        "kimi",
+        "--id",
+        "k1",
+        "--path",
+        pi_path.to_str().unwrap(),
+        "--view",
+        "activity",
+        "--compact",
+    ]);
+    assert_eq!(kimi_out.status.code(), Some(1));
+    let kimi_err: Value = serde_json::from_slice(&kimi_out.stdout).unwrap();
+    assert_eq!(kimi_err["error"]["code"], "unsupported");
+
     let _ = fs::remove_dir_all(&dir);
 }
 
