@@ -3,13 +3,14 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use rusqlite::{params, Connection};
+#[cfg(test)]
+use rusqlite::Connection;
 use serde_json::Value;
 
 use super::{Sink, TranscriptEvent};
 use crate::envelope::ApiError;
 use crate::models::SessionInfo;
-use crate::parsers::{cursor, opencode, parse_json_timestamp};
+use crate::parsers::{cursor, opencode::history};
 
 fn unreadable(e: impl std::fmt::Display) -> ApiError {
     ApiError::not_found(format!("cannot read SQLite session history: {e}"))
@@ -30,180 +31,19 @@ pub(super) fn tool_input(raw: &Value) -> Option<Value> {
     )
 }
 
-fn open_part(sink: &mut Sink, part: &Value, role: &str, id: &str, ts: Option<f64>, v2: bool) {
-    if part["synthetic"].as_bool() == Some(true) {
-        return;
-    }
-    match part["type"].as_str() {
-        Some("text") if matches!(role, "user" | "assistant") => {
-            if let Some(text) = string(&part["text"]) {
-                sink.push_text(
-                    if role == "user" {
-                        "user_message"
-                    } else {
-                        "assistant_message"
-                    },
-                    ts,
-                    text,
-                );
-            }
-        }
-        Some("reasoning" | "thinking" | "compaction") => {
-            if let Some(text) = string(&part["text"]).or_else(|| string(&part["state"]["summary"]))
-            {
-                sink.push_text("thinking", ts, text);
-            }
-        }
-        Some("tool") => {
-            let state = &part["state"];
-            let call_id = string(&part[if v2 { "id" } else { "callID" }])
-                .or_else(|| (!id.is_empty()).then(|| id.to_owned()));
-            let name =
-                string(&part[if v2 { "name" } else { "tool" }]).unwrap_or_else(|| "tool".into());
-            sink.push_tool_call(ts, call_id.clone(), name, tool_input(&state["input"]));
-            let status = state["status"].as_str();
-            if matches!(status, Some("completed" | "error")) {
-                let failed = status == Some("error");
-                let key = if failed {
-                    "error"
-                } else if v2 {
-                    "content"
-                } else {
-                    "output"
-                };
-                sink.push_tool_result(
-                    ts,
-                    call_id,
-                    Some(if failed { "error" } else { "ok" }.into()),
-                    sink.output(state.get(key)),
-                );
-            }
-        }
-        _ => {}
-    }
-}
-
-fn opencode_v2(conn: &Connection, id: &str, sink: &mut Sink) -> Result<bool, ApiError> {
-    if !opencode::table_exists(conn, "session_message") {
-        return Ok(false);
-    }
-    let mut statement = conn.prepare("SELECT id, type, data, time_created FROM session_message WHERE session_id=?1 ORDER BY seq,id").map_err(unreadable)?;
-    let mut rows = statement.query([id]).map_err(unreadable)?;
-    let mut found = false;
-    while let Some(row) = rows.next().map_err(unreadable)? {
-        found = true;
-        let mid: String = row.get(0).map_err(unreadable)?;
-        let role: String = row
-            .get::<_, Option<String>>(1)
-            .map_err(unreadable)?
-            .unwrap_or_default();
-        let Some(raw) = row.get::<_, Option<String>>(2).map_err(unreadable)? else {
-            continue;
-        };
-        let Ok(data) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        let ts = parse_json_timestamp(data["time"].get("created")).or_else(|| {
-            row.get::<_, f64>(3)
-                .ok()
-                .map(|t| if t > 1e12 { t / 1000.0 } else { t })
-        });
-        match role.as_str() {
-            "user" => sink.push_text("user_message", ts, opencode::extract_v2_text(&data)),
-            "assistant" => {
-                let before = sink.events.len();
-                if let Some(parts) = data["content"]
-                    .as_array()
-                    .or_else(|| data["parts"].as_array())
-                {
-                    for part in parts {
-                        open_part(sink, part, "assistant", &mid, ts, true);
-                    }
-                } else if let Some(text) =
-                    string(&data["content"]).or_else(|| string(&data["text"]))
-                {
-                    sink.push_text("assistant_message", ts, text);
-                }
-                if !sink.events[before..]
-                    .iter()
-                    .any(|e| e.event_type == "assistant_message")
-                {
-                    if let Some(error) = opencode::error_text_from_value(&data) {
-                        sink.push_text("assistant_message", ts, error);
-                    }
-                }
-            }
-            "compaction" => {
-                if let Some(text) = string(&data["summary"]) {
-                    sink.push_text("thinking", ts, text);
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(found)
-}
-
-fn opencode_v1(conn: &Connection, id: &str, sink: &mut Sink) -> Result<(), ApiError> {
-    if !opencode::table_exists(conn, "message") || !opencode::table_exists(conn, "part") {
-        return Ok(());
-    }
-    let mut msgs = conn
-        .prepare(
-            "SELECT id,data,time_created FROM message WHERE session_id=?1 ORDER BY time_created,id",
-        )
-        .map_err(unreadable)?;
-    let mut parts = conn
-        .prepare("SELECT id,data FROM part WHERE message_id=?1 ORDER BY id")
-        .map_err(unreadable)?;
-    let mut rows = msgs.query([id]).map_err(unreadable)?;
-    while let Some(row) = rows.next().map_err(unreadable)? {
-        let mid: String = row.get(0).map_err(unreadable)?;
-        let Some(raw) = row.get::<_, Option<String>>(1).map_err(unreadable)? else {
-            continue;
-        };
-        let Ok(data) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        let role = data["role"].as_str().unwrap_or("");
-        let ts = parse_json_timestamp(data["time"].get("created")).or_else(|| {
-            row.get::<_, f64>(2)
-                .ok()
-                .map(|t| if t > 1e12 { t / 1000.0 } else { t })
-        });
-        let before = sink.events.len();
-        let mut part_rows = parts.query(params![mid]).map_err(unreadable)?;
-        while let Some(p) = part_rows.next().map_err(unreadable)? {
-            let pid: String = p.get(0).map_err(unreadable)?;
-            let Some(raw) = p.get::<_, Option<String>>(1).map_err(unreadable)? else {
-                continue;
-            };
-            if let Ok(data) = serde_json::from_str::<Value>(&raw) {
-                open_part(sink, &data, role, &pid, ts, false);
-            }
-        }
-        if role == "assistant"
-            && !sink.events[before..]
-                .iter()
-                .any(|e| e.event_type == "assistant_message")
-        {
-            if let Some(error) = opencode::error_text_from_value(&data) {
-                sink.push_text("assistant_message", ts, error);
-            }
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn opencode_events(
     session: &SessionInfo,
     keep_output: bool,
 ) -> Result<Vec<TranscriptEvent>, ApiError> {
-    let conn = opencode::connect_ro(Path::new(&session.path)).map_err(unreadable)?;
     let mut sink = Sink::new(keep_output);
-    if !opencode_v2(&conn, &session.id, &mut sink)? {
-        opencode_v1(&conn, &session.id, &mut sink)?;
-    }
+    history::visit_history(
+        Path::new(&session.path),
+        &session.id,
+        history::Detail::Transcript,
+        |event| {
+            sink.push_activity(event);
+        },
+    )?;
     Ok(sink.events)
 }
 
@@ -338,40 +178,6 @@ fn cursor_store(path: &Path, sink: &mut Sink) -> Result<(), ApiError> {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn opencode_v2_preserves_tool_pair_and_error_only_message() {
-        let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE session_message(id TEXT,session_id TEXT,type TEXT,data TEXT,time_created INTEGER,seq INTEGER)").unwrap();
-        let rows = [
-            ("user", json!({"text":"hello"})),
-            (
-                "assistant",
-                json!({"content":[{"type":"tool","id":"id1","name":"read","state":{"input":{"path":"tmp"},"status":"completed","content":"ok"}}]}),
-            ),
-            (
-                "assistant",
-                json!({"error":{"data":{"message":"quota exceeded"}}}),
-            ),
-        ];
-        for (i, (role, row)) in rows.iter().enumerate() {
-            db.execute("INSERT INTO session_message VALUES (CAST(?1 AS TEXT),'sample',?2,?3,1760000000000,?1)",params![i,role,row.to_string()]).unwrap();
-        }
-        let mut sink = Sink::new(true);
-        assert!(opencode_v2(&db, "sample", &mut sink).unwrap());
-        assert_eq!(
-            sink.events.iter().map(|e| e.event_type).collect::<Vec<_>>(),
-            [
-                "user_message",
-                "tool_call",
-                "tool_result",
-                "assistant_message"
-            ]
-        );
-        assert_eq!(sink.events[2].call_id.as_deref(), Some("id1"));
-        assert_eq!(sink.events[2].status.as_deref(), Some("ok"));
-        assert_eq!(sink.events[3].text.as_deref(), Some("quota exceeded"));
-    }
 
     #[test]
     fn cursor_pairs_result_written_before_call() {

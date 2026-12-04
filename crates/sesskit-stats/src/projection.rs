@@ -65,6 +65,16 @@ const OPENCODE: Fields = &[
     ("metadata", Nested(&[("source", Raw)])),
 ];
 
+const OPENCODE_HISTORY_PART: Fields = &[("type", Raw), ("text", Raw), ("synthetic", Raw)];
+const OPENCODE_HISTORY: Fields = &[
+    ("role", Raw),
+    ("text", Raw),
+    ("content", Nested(OPENCODE_HISTORY_PART)),
+    ("parts", Nested(OPENCODE_HISTORY_PART)),
+    ("error", Raw),
+    ("time", Nested(&[("created", Raw)])),
+];
+
 const CODEX_LIST: Fields = &[
     ("type", Raw),
     ("timestamp", Raw),
@@ -170,6 +180,8 @@ fn fields(profile: &str) -> Option<Fields> {
         "claude_excerpt" => Some(CLAUDE),
         "codex_excerpt" => Some(CODEX),
         "opencode_list" => Some(OPENCODE),
+        "opencode_history" => Some(OPENCODE_HISTORY),
+        "opencode_history_part" => Some(OPENCODE_HISTORY_PART),
         "codex_list" => Some(CODEX_LIST),
         "codex_summary" => Some(CODEX_SUMMARY),
         "pi_list" => Some(PI_FIELDS),

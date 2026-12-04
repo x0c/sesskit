@@ -15,6 +15,8 @@ use crate::models::{
 use crate::parsers::{cwd_exists, RuntimeParser, ScanOptions};
 use crate::timeutil::format_message_time;
 
+pub(crate) mod history;
+
 pub struct OpenCodeParser;
 
 pub(crate) fn connect_ro(path: &Path) -> Result<Connection, String> {
@@ -119,14 +121,25 @@ fn scan_v2_db(
     if !table_exists(conn, "session_v2") || !table_exists(conn, "session_message") {
         return Ok(Vec::new());
     }
-    let (sql, param) = if let Some(id) = exact {
-        ("SELECT id, title, directory, time_updated, parent_id FROM session_v2 WHERE id=?1 AND (parent_id IS NULL OR parent_id='')",
-         rusqlite::types::Value::Text(id.to_owned()))
+    let legacy = if table_exists(conn, "session")
+        && table_exists(conn, "message")
+        && table_exists(conn, "part")
+    {
+        " AND NOT EXISTS (SELECT 1 FROM session legacy WHERE legacy.id=s.id)"
     } else {
-        ("SELECT id, title, directory, time_updated, parent_id FROM session_v2 WHERE (parent_id IS NULL OR parent_id='') ORDER BY time_updated DESC LIMIT ?1",
-         rusqlite::types::Value::Integer(opts.limit.saturating_mul(4).max(40).min(i64::MAX as usize) as i64))
+        ""
     };
-    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let mut sql = format!("SELECT id,title,directory,time_updated FROM session_v2 s WHERE (parent_id IS NULL OR parent_id=''){legacy}");
+    let param = if let Some(id) = exact {
+        sql.push_str(" AND s.id=?1");
+        rusqlite::types::Value::Text(id.to_owned())
+    } else {
+        sql.push_str(" ORDER BY time_updated DESC LIMIT ?1");
+        rusqlite::types::Value::Integer(
+            opts.limit.saturating_mul(4).max(40).min(i64::MAX as usize) as i64
+        )
+    };
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     struct MetaRow {
         id: String,
         title: Option<String>,
@@ -596,139 +609,17 @@ impl RuntimeParser for OpenCodeParser {
         history_path: &str,
         include_errors: bool,
     ) -> Result<Vec<ConversationMessage>, ApiError> {
-        let db_path = Path::new(history_path);
-        let conn = connect_ro(db_path).map_err(|e| {
-            ApiError::not_found(format!(
-                "cannot open OpenCode database {}: {e}",
-                history_path
-            ))
-        })?;
-
         let mut messages = Vec::new();
-        if table_exists(&conn, "session_message") {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT type, data, time_created FROM session_message \
-                     WHERE session_id = ?1 ORDER BY seq ASC, id ASC",
-                )
-                .map_err(|e| ApiError::not_found(e.to_string()))?;
-            let rows = stmt
-                .query_map([id], |r| {
-                    Ok((
-                        r.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                        r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                        r.get::<_, Option<i64>>(2)?,
-                    ))
-                })
-                .map_err(|e| ApiError::not_found(e.to_string()))?;
-
-            for (row_type, raw_data, tc) in rows.flatten() {
-                let Ok(data) = serde_json::from_str::<Value>(&raw_data) else {
-                    continue;
-                };
-                let role = data
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .unwrap_or(row_type.as_str());
-                let role_static = match role {
-                    "user" => "user",
-                    "assistant" => "assistant",
-                    _ => continue,
-                };
-                let mut text = extract_v2_text(&data);
-                if text.is_empty() && role_static == "assistant" && include_errors {
-                    if let Some(et) = error_text_from_value(&data) {
-                        text = et;
-                    }
+        history::visit_history(
+            Path::new(history_path),
+            id,
+            history::Detail::Conversation,
+            |event| {
+                if let Some(message) = event.into_conversation(include_errors) {
+                    messages.push(message);
                 }
-                if text.is_empty() {
-                    continue;
-                }
-                let ts = tc.map(|t| {
-                    if t > 1_000_000_000_000 {
-                        t as f64 / 1000.0
-                    } else {
-                        t as f64
-                    }
-                });
-                messages.push(ConversationMessage {
-                    role: role_static,
-                    text,
-                    timestamp: ts,
-                });
-            }
-            if !messages.is_empty() {
-                return Ok(messages);
-            }
-        }
-
-        if table_exists(&conn, "message") && table_exists(&conn, "part") {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, data, time_created FROM message \
-                     WHERE session_id = ?1 ORDER BY time_created ASC, id ASC",
-                )
-                .map_err(|e| ApiError::not_found(e.to_string()))?;
-            let mut part_stmt = conn
-                .prepare("SELECT data FROM part WHERE message_id = ?1 ORDER BY id ASC")
-                .map_err(|e| ApiError::not_found(e.to_string()))?;
-            let rows = stmt
-                .query_map([id], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                        r.get::<_, Option<i64>>(2)?,
-                    ))
-                })
-                .map_err(|e| ApiError::not_found(e.to_string()))?;
-
-            for (mid, raw_data, tc) in rows.flatten() {
-                let Ok(msg) = serde_json::from_str::<Value>(&raw_data) else {
-                    continue;
-                };
-                let role_static = match msg.get("role").and_then(Value::as_str) {
-                    Some("user") => "user",
-                    Some("assistant") => "assistant",
-                    _ => continue,
-                };
-                let mut texts = Vec::new();
-                if let Ok(prows) = part_stmt.query_map([&mid], |r| r.get::<_, Option<String>>(0)) {
-                    for pdata in prows.flatten().flatten() {
-                        if let Ok(part) = serde_json::from_str::<Value>(&pdata) {
-                            if part.get("type").and_then(Value::as_str) == Some("text") {
-                                if let Some(t) = part.get("text").and_then(Value::as_str) {
-                                    let trimmed = t.trim();
-                                    if !trimmed.is_empty() {
-                                        texts.push(trimmed.to_string());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                let mut text = texts.join("\n\n");
-                if text.is_empty() && role_static == "assistant" && include_errors {
-                    if let Some(et) = error_text_from_value(&msg) {
-                        text = et;
-                    }
-                }
-                if text.is_empty() {
-                    continue;
-                }
-                let ts = tc.map(|t| {
-                    if t > 1_000_000_000_000 {
-                        t as f64 / 1000.0
-                    } else {
-                        t as f64
-                    }
-                });
-                messages.push(ConversationMessage {
-                    role: role_static,
-                    text,
-                    timestamp: ts,
-                });
-            }
-        }
+            },
+        )?;
         Ok(messages)
     }
 }

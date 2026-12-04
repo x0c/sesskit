@@ -114,10 +114,25 @@ shows no throughput gain. The broader Rust verifier passed 51 real histories
 across six runtimes, which checks internal projections, not full parity with
 all archived capabilities.
 
-Next, use OpenCode v1/v2 as the SQLite counterexample: require one read
-revision across related message and part rows, native provenance, and explicit
-handling of updated rows before investing in a public activity schema. Then
-require replay and terminal-evidence tests on an append-first runtime such as
+**SQLite slice delivered for OpenCode v1/v2.** Choose the native
+session family before projecting any text: a v1 session row owns a migrated
+ID; otherwise use its v2 rows, or the legacy message rows in a metadata-free
+store. An empty view must never trigger a switch to another family. Read the
+choice and related message/part rows in one short WAL-visible transaction.
+Keep v2 user source text verbatim in plain conversations and keep each
+visible text part in native order; the existing v1 wire projection still
+trims text. Updated rows appear on the next read, so a row ID alone is not a
+resume guarantee. A two-connection fixture commits an update between reads of
+related rows: the open reader emits the original text, and the next read emits
+the updated text, including while that revision remains in the WAL. On ten
+stable real OpenCode histories, ordered text matches against the archived API
+improved from six to ten; the previous Rust transcript events, status, and
+last-agent excerpts matched on all ten. The old stream cursor resumed with
+identical records. Five alternating runs measured `read-history` 10.6 → 9.9 ms,
+`share` 15.9 → 15.7 ms and `show` 13.8 → 13.1 ms for the same reference; no
+throughput claim follows from those single-session medians.
+
+Next, require replay and terminal-evidence tests on an append-first runtime such as
 Codex before replacing external incremental APIs. Migrate independent search,
 observation and analysis paths when their contracts pass. This avoids a bulk
 port of dormant APIs or a new service whose cost only appears at deployment.

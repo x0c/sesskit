@@ -430,9 +430,13 @@ remaining differences were Pi's grouping of two assistant items into one and
 a one-character OpenCode text difference. The installed Python adapter
 projects plain messages from typed activity for both runtimes; comparing
 against its legacy parser functions alone would miss this distinction.
-The Rust verifier separately passed 51 real histories across six runtimes;
-that checks Rust conversation-to-transcript coverage, not host equivalence.
-Verify the consumer's actual call path before changing its default.
+The [shared Pi and OpenCode decoders](ABSTRACTION_REDESIGN.md#rust-implementation-boundary)
+then closed both text differences: all 25 ordered plain conversations matched
+in the installed-host smoke test. The Rust verifier separately passed 51 real
+histories across six runtimes; that checks Rust conversation-to-transcript
+coverage, not host equivalence. These plain comparisons do not cover typed
+activity, completion notifications, or native feeds. Verify the consumer's
+actual call path before changing its default.
 
 ### Native CLI performance follow-up
 
