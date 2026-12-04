@@ -443,3 +443,114 @@ def test_verify_live_all_runtimes_smoke() -> None:
     assert payload["data"]["totals"]["failures"] == 0
 
 
+def test_m4_usage_performance_stream_upgrade_fixtures(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    proj.mkdir()
+
+    # Pi session with native usage tokens
+    _write_jsonl(
+        tmp_path / ".pi" / "agent" / "sessions" / "proj" / "2026-12-04_pi-usage.jsonl",
+        [
+            {"type": "session", "id": "pi-usage-88888888", "cwd": str(proj), "timestamp": "2026-12-04T03:00:00Z"},
+            {
+                "type": "message",
+                "id": "u1",
+                "parentId": None,
+                "timestamp": "2026-12-04T03:00:01Z",
+                "message": {"role": "user", "content": [{"type": "text", "text": "count tokens"}]},
+            },
+            {
+                "type": "message",
+                "id": "u2",
+                "parentId": "u1",
+                "timestamp": "2026-12-04T03:00:05Z",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "stop",
+                    "model": "claude-sonnet-4",
+                    "usage": {"input": 1000, "output": 500, "totalTokens": 1500},
+                    "content": [{"type": "text", "text": "Done counting."}],
+                },
+            },
+        ],
+    )
+
+    # Kimi v1.5 session with native turn.ended durationMs
+    kimi_sdir = tmp_path / ".kimi-code" / "sessions" / "wd_proj" / "session_kimi_perf"
+    kimi_sdir.mkdir(parents=True)
+    (kimi_sdir / "state.json").write_text(
+        json.dumps({"id": "session_kimi_perf", "cwd": str(proj), "lastTurnReason": "completed"}),
+        encoding="utf-8",
+    )
+    _write_jsonl(
+        kimi_sdir / "agents" / "main" / "wire.jsonl",
+        [
+            {"type": "turn.prompt", "input": "measure perf", "time": 1796360000000},
+            {"type": "context.append_message", "message": {"role": "assistant", "content": "measured"}, "time": 1796360002450},
+            {"type": "turn.ended", "turnId": "t1", "reason": "completed", "durationMs": 2450, "time": 1796360002450},
+        ],
+    )
+
+    # usage validation & summary + detail pagination
+    assert _run_rs("usage", "pi:pi-usage-88888888", "--detail", "bogus", "--home", str(tmp_path)).returncode == 2
+    assert _run_rs("usage", "pi:pi-usage-88888888", "--limit", "5", "--home", str(tmp_path)).returncode == 2
+    assert _run_rs("usage", "pi:pi-usage-88888888", "--turn-id", "a", "--message-id", "b", "--home", str(tmp_path)).returncode == 2
+
+    rs_usage = _run_rs("usage", "pi:pi-usage-88888888", "--detail", "records", "--limit", "1", "--home", str(tmp_path), "--compact")
+    assert rs_usage.returncode == 0
+    udata = json.loads(rs_usage.stdout)["data"]
+    assert udata["schema"] == "sesskit.usage/v1"
+    assert udata["state"] == "available"
+    assert udata["summary"]["metrics"]["total_tokens"]["known_total"] == 1500
+    assert udata["models"] == ["claude-sonnet-4"]
+    assert udata["detail"]["returned"] == 1
+
+    # performance validation & Kimi native durationMs
+    assert _run_rs("performance", "kimi:session_kimi_perf", "--detail", "bogus", "--home", str(tmp_path)).returncode == 2
+    rs_perf = _run_rs("performance", "kimi:session_kimi_perf", "--detail", "records", "--home", str(tmp_path), "--compact")
+    assert rs_perf.returncode == 0
+    pdata = json.loads(rs_perf.stdout)["data"]
+    assert pdata["schema"] == "sesskit.performance/v1"
+    assert pdata["state"] == "available"
+    assert pdata["summary"]["record_count"] == 1
+    assert pdata["detail"]["items"][0]["duration_ms"] == 2450.0
+    assert pdata["detail"]["items"][0]["tokens_per_second"] is None
+
+    # stream --once JSONL schema & cursor resume + not_found stream error
+    required_stream_keys = {
+        "schema", "session", "seq", "generation", "mode", "type", "state",
+        "history_state", "key", "event", "complete", "reason", "gap",
+        "cursor", "outcome", "truncated", "error",
+    }
+    rs_stream = _run_rs("stream", "pi:pi-usage-88888888", "--once", "--home", str(tmp_path))
+    assert rs_stream.returncode == 0
+    lines = [json.loads(line) for line in rs_stream.stdout.strip().splitlines()]
+    assert len(lines) >= 5  # state + 2 upserts + checkpoint + end
+    for rec in lines:
+        assert set(rec.keys()) == required_stream_keys
+        assert rec["schema"] == "sesskit.message-stream/v1"
+    assert [r["type"] for r in lines] == ["state", "upsert", "upsert", "checkpoint", "end"]
+    assert [r["seq"] for r in lines] == [1, 2, 3, 4, 5]
+    ckpt_cursor = lines[3]["cursor"]
+    rs_resumed = _run_rs("stream", "pi:pi-usage-88888888", "--once", "--cursor", ckpt_cursor, "--home", str(tmp_path))
+    assert rs_resumed.returncode == 0
+    resumed_types = [json.loads(line)["type"] for line in rs_resumed.stdout.strip().splitlines()]
+    assert resumed_types == ["state", "checkpoint", "end"]
+
+    rs_stream_nf = _run_rs("stream", "pi:nonexistent-id", "--once", "--home", str(tmp_path))
+    assert rs_stream_nf.returncode == 3
+    nf_rec = json.loads(rs_stream_nf.stdout.strip())
+    assert nf_rec["schema"] == "sesskit.message-stream/v1"
+    assert nf_rec["type"] == "end"
+    assert nf_rec["error"]["code"] == "not_found"
+
+    # upgrade --dry-run --offline
+    rs_upg = _run_rs("upgrade", "--dry-run", "--offline", "--compact")
+    assert rs_upg.returncode == 0
+    upg = json.loads(rs_upg.stdout)["data"]
+    assert upg["install_kind"] == "native_binary"
+    assert upg["dry_run"] is True
+    assert upg["upgraded"] is False
+
+
+

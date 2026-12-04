@@ -10,10 +10,14 @@ pub mod envelope;
 pub mod models;
 pub mod parsers;
 pub mod paths;
+pub mod performance;
 pub mod skills;
 pub mod stats;
+pub mod stream;
 pub mod timeutil;
 pub mod transcript;
+pub mod upgrade;
+pub mod usage;
 pub mod verify;
 
 pub use envelope::{

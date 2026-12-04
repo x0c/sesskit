@@ -10,10 +10,14 @@ use sesskit_core::commands::{
     run_export, run_list, run_search, run_show, ExportQuery, ListQuery, SearchQuery, ShowQuery,
 };
 use sesskit_core::describe::{describe_all, describe_command};
+use sesskit_core::performance::{run_performance, PerformanceQuery};
 use sesskit_core::skills::{run_skills, SkillsQuery};
 use sesskit_core::stats::{build_stats_ledger, StatsGroupBy, StatsQuery};
+use sesskit_core::stream::{run_stream, stream_error_record, StreamQuery};
 use sesskit_core::timeutil::parse_time_bound;
 use sesskit_core::transcript::{run_share, ShareQuery};
+use sesskit_core::upgrade::{run_upgrade, UpgradeQuery};
+use sesskit_core::usage::{run_usage, UsageQuery};
 use sesskit_core::verify::{run_verify, VerifyQuery};
 use sesskit_core::{err, ok, render_json, ApiError, EXIT_ERROR, EXIT_OK, EXIT_USAGE, TOOL_VERSION};
 
@@ -42,15 +46,9 @@ enum Commands {
     /// Export full plain-text conversations in a time range
     Export(ExportArgs),
     /// Show preserved native token/cost usage for one session
-    Usage {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        _rest: Vec<String>,
-    },
+    Usage(UsageArgs),
     /// Show preserved native timing/rate evidence for one session
-    Performance {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        _rest: Vec<String>,
-    },
+    Performance(PerformanceArgs),
     /// Show windowed active-time ledger per session or per project (read-only, 7-day default)
     Stats(StatsArgs),
     /// Inspect or summarize normalized skill invocations across runtimes
@@ -58,19 +56,13 @@ enum Commands {
     /// Export unified transcript events (thinking + tool calls)
     Share(ShareArgs),
     /// Read-only JSONL message events with automatic history degradation
-    Stream {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        _rest: Vec<String>,
-    },
+    Stream(StreamArgs),
     /// Run conformance + real-history parity checks over local sessions
     Verify(VerifyArgs),
     /// Show the installed SessKit package version (offline; no history scan)
     Version(VersionArgs),
     /// Check or upgrade this SessKit installation; writes no session history
-    Upgrade {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        _rest: Vec<String>,
-    },
+    Upgrade(UpgradeArgs),
     /// Machine-readable command/argument descriptions
     Describe(DescribeArgs),
 }
@@ -298,6 +290,133 @@ struct VerifyArgs {
     /// Override home directory for session discovery (testing/isolation)
     #[arg(long)]
     home: Option<PathBuf>,
+    /// Single-line compact JSON output
+    #[arg(long)]
+    compact: bool,
+    /// Single-line JSON output (same as --compact)
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct UsageArgs {
+    /// Session reference (runtime:id, full id, or unique prefix)
+    session: String,
+    /// Detail view: summary, records, observations, or messages
+    #[arg(long, default_value = "summary")]
+    detail: String,
+    /// Page size (valid with non-summary --detail only)
+    #[arg(long)]
+    limit: Option<i64>,
+    /// Opaque page cursor (valid with non-summary --detail only)
+    #[arg(long)]
+    cursor: Option<String>,
+    /// Filter by turn id (mutually exclusive with --message-id)
+    #[arg(long)]
+    turn_id: Option<String>,
+    /// Filter by message id (mutually exclusive with --turn-id)
+    #[arg(long)]
+    message_id: Option<String>,
+    /// Filter by native model name (repeatable)
+    #[arg(long = "model")]
+    models: Vec<String>,
+    /// Per-runtime scan depth for reference resolution (default 200)
+    #[arg(long, default_value_t = 200)]
+    scan_limit: usize,
+    /// Keep sessions whose project directory was deleted
+    #[arg(long)]
+    include_missing_cwd: bool,
+    /// Override home directory for session discovery (testing/isolation)
+    #[arg(long)]
+    home: Option<PathBuf>,
+    /// Single-line compact JSON output
+    #[arg(long)]
+    compact: bool,
+    /// Single-line JSON output (same as --compact)
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct PerformanceArgs {
+    /// Session reference (runtime:id, full id, or unique prefix)
+    session: String,
+    /// Detail view: summary or records
+    #[arg(long, default_value = "summary")]
+    detail: String,
+    /// Page size (valid with --detail records only)
+    #[arg(long)]
+    limit: Option<i64>,
+    /// Opaque page cursor (valid with --detail records only)
+    #[arg(long)]
+    cursor: Option<String>,
+    /// Filter by turn id (mutually exclusive with --message-id)
+    #[arg(long)]
+    turn_id: Option<String>,
+    /// Filter by message id (mutually exclusive with --turn-id)
+    #[arg(long)]
+    message_id: Option<String>,
+    /// Per-runtime scan depth for reference resolution (default 200)
+    #[arg(long, default_value_t = 200)]
+    scan_limit: usize,
+    /// Keep sessions whose project directory was deleted
+    #[arg(long)]
+    include_missing_cwd: bool,
+    /// Override home directory for session discovery (testing/isolation)
+    #[arg(long)]
+    home: Option<PathBuf>,
+    /// Single-line compact JSON output
+    #[arg(long)]
+    compact: bool,
+    /// Single-line JSON output (same as --compact)
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct StreamArgs {
+    /// Session reference (runtime:id, full id, or unique prefix)
+    session: String,
+    /// Emit one bounded history snapshot and exit
+    #[arg(long)]
+    once: bool,
+    /// Follow continuously without default 60s/1000-record/256KiB budgets
+    #[arg(long)]
+    unbounded: bool,
+    /// Max follow seconds (default 60)
+    #[arg(long, default_value_t = 60.0)]
+    timeout: f64,
+    /// Max event records to emit (default 1000)
+    #[arg(long, default_value_t = 1000)]
+    max_events: usize,
+    /// Max JSONL bytes to emit (default 262144)
+    #[arg(long, default_value_t = 262_144)]
+    max_bytes: usize,
+    /// Poll interval in milliseconds when following (default 250)
+    #[arg(long, default_value_t = 250)]
+    poll_interval_ms: u64,
+    /// Resume cursor from a previous checkpoint
+    #[arg(long)]
+    cursor: Option<String>,
+    /// Per-runtime scan depth for reference resolution (default 200)
+    #[arg(long, default_value_t = 200)]
+    limit: usize,
+    /// Keep sessions whose project directory was deleted
+    #[arg(long)]
+    include_missing_cwd: bool,
+    /// Override home directory for session discovery (testing/isolation)
+    #[arg(long)]
+    home: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct UpgradeArgs {
+    /// Check for updates without modifying installation
+    #[arg(long)]
+    dry_run: bool,
+    /// Skip network lookup (for offline/test verification)
+    #[arg(long)]
+    offline: bool,
     /// Single-line compact JSON output
     #[arg(long)]
     compact: bool,
@@ -536,6 +655,85 @@ fn cmd_verify(args: &VerifyArgs) -> Result<(serde_json::Value, bool, i32), ApiEr
     Ok((report, compact, if passed { EXIT_OK } else { EXIT_ERROR }))
 }
 
+fn cmd_usage(args: &UsageArgs) -> Result<(serde_json::Value, bool), ApiError> {
+    let compact = args.compact || args.json;
+    let query = UsageQuery {
+        home: resolve_home(args.home.clone())?,
+        session_ref: args.session.clone(),
+        detail: args.detail.clone(),
+        limit: args.limit,
+        cursor: args.cursor.clone(),
+        turn_id: args.turn_id.clone(),
+        message_id: args.message_id.clone(),
+        models: args.models.clone(),
+        scan_limit: args.scan_limit,
+        include_missing_cwd: args.include_missing_cwd,
+    };
+    Ok((run_usage(&query)?, compact))
+}
+
+fn cmd_performance(args: &PerformanceArgs) -> Result<(serde_json::Value, bool), ApiError> {
+    let compact = args.compact || args.json;
+    let query = PerformanceQuery {
+        home: resolve_home(args.home.clone())?,
+        session_ref: args.session.clone(),
+        detail: args.detail.clone(),
+        limit: args.limit,
+        cursor: args.cursor.clone(),
+        turn_id: args.turn_id.clone(),
+        message_id: args.message_id.clone(),
+        scan_limit: args.scan_limit,
+        include_missing_cwd: args.include_missing_cwd,
+    };
+    Ok((run_performance(&query)?, compact))
+}
+
+fn cmd_upgrade(args: &UpgradeArgs) -> Result<(serde_json::Value, bool), ApiError> {
+    let compact = args.compact || args.json;
+    let query = UpgradeQuery {
+        dry_run: args.dry_run,
+        offline: args.offline,
+    };
+    Ok((run_upgrade(&query)?, compact))
+}
+
+fn cmd_stream(args: &StreamArgs) -> ExitCode {
+    let home = match resolve_home(args.home.clone()) {
+        Ok(h) => h,
+        Err(e) => {
+            let rec = stream_error_record(&args.session, &e);
+            if let Ok(line) = serde_json::to_string(&rec) {
+                println!("{line}");
+            }
+            return ExitCode::from(e.exit_code as u8);
+        }
+    };
+    let query = StreamQuery {
+        home,
+        session_ref: args.session.clone(),
+        once: args.once,
+        unbounded: args.unbounded,
+        timeout_secs: args.timeout,
+        max_events: args.max_events,
+        max_bytes: args.max_bytes,
+        poll_interval_ms: args.poll_interval_ms,
+        cursor: args.cursor.clone(),
+        scan_limit: args.limit,
+        include_missing_cwd: args.include_missing_cwd,
+    };
+    let mut stdout = std::io::stdout().lock();
+    match run_stream(&query, &mut stdout) {
+        Ok(()) => ExitCode::from(EXIT_OK as u8),
+        Err(e) => {
+            let rec = stream_error_record(&args.session, &e);
+            if let Ok(line) = serde_json::to_string(&rec) {
+                println!("{line}");
+            }
+            ExitCode::from(e.exit_code as u8)
+        }
+    }
+}
+
 fn cmd_version(args: &VersionArgs) -> Result<(serde_json::Value, bool), ApiError> {
     Ok((
         serde_json::json!({
@@ -606,18 +804,6 @@ fn cmd_stats(args: &StatsArgs) -> Result<(serde_json::Value, bool), ApiError> {
     Ok((data, args.compact || args.json))
 }
 
-fn not_migrated(name: &str, milestone: &str) -> ApiError {
-    ApiError::new(
-        "not_implemented",
-        format!(
-            "command `{name}` is not yet migrated to the standalone Rust CLI (scheduled for {milestone})"
-        ),
-        EXIT_ERROR,
-    )
-    .with_hint("use the Python CLI during migration, or run `sesskit describe` for status")
-    .with_next_commands(["sesskit describe"])
-}
-
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().collect();
     let compact_fallback = compact_requested(&argv);
@@ -664,6 +850,10 @@ fn main() -> ExitCode {
         };
     }
 
+    if let Commands::Stream(args) = &cli.command {
+        return cmd_stream(args);
+    }
+
     let result = match &cli.command {
         Commands::List(args) => cmd_list(args),
         Commands::Search(args) => cmd_search(args),
@@ -674,11 +864,10 @@ fn main() -> ExitCode {
         Commands::Export(args) => cmd_export(args),
         Commands::Share(args) => cmd_share(args),
         Commands::Skills(args) => cmd_skills(args),
-        Commands::Verify(_) => unreachable!(),
-        Commands::Usage { .. } => Err(not_migrated("usage", "M4")),
-        Commands::Performance { .. } => Err(not_migrated("performance", "M4")),
-        Commands::Stream { .. } => Err(not_migrated("stream", "M4")),
-        Commands::Upgrade { .. } => Err(not_migrated("upgrade", "M4")),
+        Commands::Usage(args) => cmd_usage(args),
+        Commands::Performance(args) => cmd_performance(args),
+        Commands::Upgrade(args) => cmd_upgrade(args),
+        Commands::Verify(_) | Commands::Stream(_) => unreachable!(),
     };
 
     match result {
