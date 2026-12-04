@@ -114,7 +114,14 @@ records as `share` without discovering the session or exporting metadata.
 were omitted. The count reflects the decoded transcript; it does not limit
 native input bytes read. A finite prefix makes search and export intake
 smaller without assigning new event identities or claiming a live feed.
-Neither view adds session metadata, typed activity, or native attachment.
+`--view message-evidence` selects the same visible messages with native
+provenance ([schema](../schemas/message-evidence.v1.json)). Check the runtime's
+`message_evidence` flag; Pi and OpenCode support this projection. Multiple
+visible parts may share a native message ID; OpenCode v1 also exposes the
+native part ID. IDs are scoped to the exact history and source family, and
+missing IDs stay null. Snapshot sequence numbers are not stable IDs or
+continuation cursors. These views do not expose complete typed activity,
+relations, or native attachment.
 
 ### Export flow
 

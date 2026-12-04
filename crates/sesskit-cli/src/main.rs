@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use sesskit_core::activity::{read_message_evidence, MESSAGE_EVIDENCE_SCHEMA};
 use sesskit_core::commands::{
     read_history, run_export, run_list, run_search, run_show, ExportQuery, ListQuery, SearchQuery,
     ShowQuery,
@@ -150,6 +151,7 @@ struct SearchArgs {
 enum HistoryView {
     Conversation,
     Transcript,
+    MessageEvidence,
 }
 
 #[derive(Debug, Args)]
@@ -163,7 +165,7 @@ struct ReadHistoryArgs {
     /// Trusted native history path, as returned by list
     #[arg(long)]
     path: String,
-    /// Output plain messages or ordered transcript v1 events
+    /// Output plain messages, ordered transcript v1 events, or messages with source evidence
     #[arg(long, value_enum, default_value = "conversation")]
     view: HistoryView,
     /// Return the first N transcript events
@@ -610,10 +612,19 @@ fn cmd_read_history(args: &ReadHistoryArgs) -> Result<(serde_json::Value, bool),
                 .collect::<Vec<_>>();
             serde_json::json!({"messages": messages})
         }
+        HistoryView::MessageEvidence => {
+            if args.limit_events.is_some() {
+                return Err(ApiError::usage("--limit-events requires --view transcript"));
+            }
+            let messages =
+                read_message_evidence(&args.runtime, &args.id, &args.path, args.include_errors)?;
+            serde_json::json!({"schema": MESSAGE_EVIDENCE_SCHEMA, "runtime": args.runtime, "id": args.id,
+                "count": messages.len(), "messages": messages})
+        }
         HistoryView::Transcript => {
             if args.include_errors {
                 return Err(ApiError::usage(
-                    "--include-errors applies to conversation; transcript preserves error events",
+                    "--include-errors applies to message views; transcript preserves error events",
                 ));
             }
             let events = load_events_at(&args.runtime, &args.id, &args.path, true)?;

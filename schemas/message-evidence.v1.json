@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/x0c/sesskit/schemas/message-evidence.v1.json",
+  "title": "SessKit visible messages with native record evidence",
+  "type": "object",
+  "required": ["schema", "runtime", "id", "count", "messages"],
+  "properties": {
+    "schema": {"const": "sesskit.message-evidence/v1"},
+    "runtime": {"type": "string"},
+    "id": {"type": "string", "minLength": 1},
+    "count": {"type": "integer", "minimum": 0},
+    "messages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["seq", "role", "text", "timestamp", "origin", "source_family", "native_message_id", "native_part_id"],
+        "properties": {
+          "seq": {"type": "integer", "minimum": 1, "description": "One-based position within this visible-message snapshot, not a native or resume ID."},
+          "role": {"enum": ["user", "assistant"]},
+          "text": {"type": "string"},
+          "timestamp": {"type": ["number", "null"]},
+          "origin": {"enum": ["human", null], "description": "Human input evidenced by the reader; null where no user origin applies."},
+          "source_family": {"type": "string", "description": "Native record family, e.g. pi_entry or opencode_v2_message."},
+          "native_message_id": {"type": ["string", "null"], "description": "Opaque native record ID scoped to the history and source family, shared by fragments from the same record."},
+          "native_part_id": {"type": ["string", "null"], "description": "Native part ID where the history supplies a separate part record."}
+        }
+      }
+    }
+  }
+}

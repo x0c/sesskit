@@ -6,7 +6,7 @@ use rusqlite::{types::ValueRef, Connection, Row};
 use serde_json::Value;
 
 use super::{connect_ro, error_text_from_value, extract_v2_text, table_exists};
-use crate::activity::{Event, Kind};
+use crate::activity::{Event, Kind, Record};
 use crate::envelope::ApiError;
 use crate::parsers::parse_json_timestamp;
 
@@ -184,7 +184,18 @@ fn visit_v2(
             continue;
         };
         let timestamp = timestamp(&data, row, 3);
-        let mut emit = |kind: Kind<'_>| visit(Event { timestamp, kind });
+        let source = Record {
+            family: "opencode_v2_message",
+            message_id: Some(&id),
+            part_id: None,
+        };
+        let mut emit = |kind: Kind<'_>| {
+            visit(Event {
+                timestamp,
+                kind,
+                source,
+            })
+        };
         match role {
             "user" => {
                 // Native v2 user data is already the human input. Leading/trailing
@@ -257,20 +268,38 @@ fn visit_v1(
         };
         let role = data["role"].as_str().unwrap_or("");
         let timestamp = timestamp(&data, row, 2);
-        let mut emit = |kind: Kind<'_>| visit(Event { timestamp, kind });
+        let source = Record {
+            family: "opencode_v1_message",
+            message_id: Some(&id),
+            part_id: None,
+        };
         let mut has_text = false;
-        let mut part_rows = parts.query([id]).map_err(unreadable)?;
+        let mut part_rows = parts.query([&id]).map_err(unreadable)?;
         while let Some(row) = part_rows.next().map_err(unreadable)? {
             let part_id: String = row.get(0).map_err(unreadable)?;
             if let Some(part) = json(row, 1, detail, "opencode_history_part")? {
-                has_text |= visit_part(&part, role, &part_id, Family::V1, &mut emit);
+                has_text |= visit_part(&part, role, &part_id, Family::V1, |kind| {
+                    let source = Record {
+                        part_id: Some(&part_id),
+                        ..source
+                    };
+                    visit(Event {
+                        timestamp,
+                        kind,
+                        source,
+                    });
+                });
             }
         }
         if role == "assistant" && !has_text {
             if let Some(error) = error_text_from_value(&data) {
-                emit(Kind::ErrorOnly {
-                    text: &error,
-                    legacy_transcript: true,
+                visit(Event {
+                    timestamp,
+                    source,
+                    kind: Kind::ErrorOnly {
+                        text: &error,
+                        legacy_transcript: true,
+                    },
                 });
             }
         }

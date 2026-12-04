@@ -4,7 +4,7 @@
 //! aggregation, runtime/command descriptors, and (across subsequent milestones)
 //! all seven runtime parsers and CLI command engines.
 
-mod activity;
+pub mod activity;
 pub mod commands;
 pub mod describe;
 pub mod envelope;

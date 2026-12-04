@@ -21,14 +21,17 @@ Exit codes: `0` ok, `1` error, `2` usage, `3` not found, `5` ambiguous.
 
 | File | Purpose |
 |---|---|
-| `schemas/session.v1.json` (packaged as `sesskit/schemas/…`) | List/search session object |
+| `schemas/session.v1.json` | List/search session object |
 | `schemas/conversation.v1.json` | Plain-text message in show/export |
 | `schemas/transcript.v1.json` | Rich event in share (`schema` field = `sesskit.transcript/v1`) |
 | `schemas/usage.v1.json` | Reconciled native token/cost observations and scoped summaries |
 | `schemas/performance.v1.json` | Named timing intervals and explicitly paired historical rates |
 | `schemas/message-stream.v1.json` | Ordered message observations, mode/reset/upsert/checkpoint/end records |
+| `schemas/message-evidence.v1.json` | Visible messages with native provenance, ordered within a read snapshot |
 
-Root `schemas/` is the doc-facing copy; wheels also ship identical files under `src/sesskit/schemas/`. When changing a schema, update **both** locations in the same change.
+Root `schemas/` is authoritative for active Rust builds. The archived `v0.3.19`
+Python source and wheels retain their matching bundled schema copies; new Rust
+schemas do not modify archived artifacts.
 
 Legacy share payloads from a host may carry that host's own schema id (e.g. `corral.share/v1`). Neutral readers accept only `sesskit.transcript/v1` (`transcript.accepted_schema_ids()` with no arguments); a host that must still read its historical payloads supplies its legacy ids via the host extension (`legacy_schema_ids`) and accepts the union.
 

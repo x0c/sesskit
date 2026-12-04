@@ -26,6 +26,7 @@ pub struct RuntimeCapabilities {
     pub performance_data: bool,
     pub compaction_markers: bool,
     pub message_origin: bool,
+    pub message_evidence: bool,
     pub conversation_include_errors: bool,
     pub skill_invocations: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -132,6 +133,7 @@ const HISTORY_CAPABILITIES: RuntimeCapabilities = RuntimeCapabilities {
     performance_data: false,
     compaction_markers: false,
     message_origin: false,
+    message_evidence: false,
     conversation_include_errors: false,
     skill_invocations: true,
     message_model_attribution: None,
@@ -163,6 +165,7 @@ pub const RUNTIMES: &[RuntimeDescriptor] = &[
         id: "opencode",
         display_name: "OpenCode",
         capabilities: RuntimeCapabilities {
+            message_evidence: true,
             native_tool_result_status: true,
             usage_data: true,
             performance_data: true,
@@ -187,6 +190,7 @@ pub const RUNTIMES: &[RuntimeDescriptor] = &[
         id: "pi",
         display_name: "Pi",
         capabilities: RuntimeCapabilities {
+            message_evidence: true,
             native_tool_result_status: true,
             usage_data: true,
             conversation_include_errors: true,
@@ -221,7 +225,7 @@ pub fn describe_command(name: &str) -> Result<serde_json::Value, ApiError> {
             {"name": "--runtime", "required": true},
             {"name": "--id", "required": true},
             {"name": "--path", "required": true},
-            {"name": "--view", "choices": ["conversation", "transcript"]},
+            {"name": "--view", "choices": ["conversation", "transcript", "message-evidence"]},
             {"name": "--limit-events", "requires_view": "transcript"},
         ])
     } else {

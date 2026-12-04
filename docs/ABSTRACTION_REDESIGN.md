@@ -157,7 +157,16 @@ describes read-only observation of persisted history. Keep `typed_activity`,
 false until available through their public contracts. Internal event types or
 fields in the archived Python package do not make the Rust flags true.
 Migrate independent search, observation and analysis paths when their evidence
-and packaging gates pass. This avoids a bulk port of
+and packaging gates pass. The first provenance slice exposes messages from
+Pi and OpenCode's shared interpreter, with native message record IDs and an
+explicit origin on user text. Use these IDs as grouping keys within the
+session, not as event IDs or cursor positions. When a native record ID is
+missing, report null rather than claiming an ordinal survives replay. On
+seven stable histories each for Pi and OpenCode, repeated native reads matched
+and all visible text matched the archived conversation API. This verifies
+message selection and native grouping on those paths; the projection does not
+provide turns, relations, or a live feed.
+This avoids a bulk port of
 dormant APIs or a new service whose cost only appears at deployment.
 
 ### Cross-runtime structure

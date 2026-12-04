@@ -58,6 +58,19 @@ fn migrated_session_family_does_not_depend_on_visible_content() {
         INSERT INTO part VALUES('p0','m1','{\"type\":\"text\",\"text\":\"context\",\"synthetic\":1}');
         INSERT INTO part VALUES('p1','m1','{\"type\":\"text\",\"text\":\"native\"}');").unwrap();
     assert_eq!(messages(&mut db, false), ["native"]);
+    let mut seen = Vec::new();
+    visit_snapshot(&mut db, "s", Detail::Conversation, |event| {
+        seen.push((
+            event.source.family,
+            event.source.message_id.unwrap().to_owned(),
+            event.source.part_id.unwrap().to_owned(),
+        ));
+    })
+    .unwrap();
+    assert_eq!(
+        seen,
+        [("opencode_v1_message", "m1".to_owned(), "p1".to_owned())]
+    );
     assert_eq!(
         visit_snapshot(&mut db, "missing", Detail::Conversation, |_| {})
             .unwrap_err()
@@ -112,7 +125,9 @@ fn v2_preserves_native_text_and_projects_tool_and_error_evidence() {
         &mut db,
         "s",
         Detail::Transcript,
-        |Event { kind, timestamp }| {
+        |Event {
+             kind, timestamp, ..
+         }| {
             kinds.push(match kind {
                 Kind::UserText { source, .. } => {
                     assert_eq!(source, "  original\n");

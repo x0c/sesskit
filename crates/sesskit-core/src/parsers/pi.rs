@@ -7,7 +7,7 @@ use rayon::prelude::*;
 use serde_json::Value;
 use sesskit_stats::jsonl;
 
-use crate::activity::{Event, Kind};
+use crate::activity::{Event, Kind, Record};
 use crate::envelope::ApiError;
 use crate::models::{
     clip_chars, display_cwd, effective_session_time, ConversationMessage, SessionInfo,
@@ -197,7 +197,18 @@ pub(crate) fn visit_history(
         if let Some(msg) = entry.get("message") {
             let timestamp = parse_json_timestamp(entry.get("timestamp"))
                 .or_else(|| parse_json_timestamp(msg.get("timestamp")));
-            visit_message(msg, |kind| visit(Event { timestamp, kind }));
+            let source = Record {
+                family: "pi_entry",
+                message_id: entry["id"].as_str(),
+                part_id: None,
+            };
+            visit_message(msg, |kind| {
+                visit(Event {
+                    timestamp,
+                    kind,
+                    source,
+                })
+            });
         }
     }
     Ok(())

@@ -82,6 +82,9 @@ fn version_and_describe_contracts() {
     assert_eq!(by_id("codex")["native_turn_boundaries"], true);
     assert_eq!(by_id("pi")["performance_data"], false);
     assert_eq!(by_id("antigravity")["usage_data"], true);
+    assert_eq!(by_id("pi")["message_evidence"], true);
+    assert_eq!(by_id("opencode")["message_evidence"], true);
+    assert_eq!(by_id("codex")["message_evidence"], false);
 
     let dunknown = run_cli(&["describe", "does-not-exist"]);
     assert_eq!(dunknown.status.code(), Some(3));
@@ -582,6 +585,45 @@ fn full_14_command_isolated_lifecycle() {
             "deep-needle-token reply"
         ]
     );
+
+    let evidence = run_cli(&[
+        "read-history",
+        "--runtime",
+        "pi",
+        "--id",
+        "pi-rich-77777777",
+        "--path",
+        pi_file.to_str().unwrap(),
+        "--view",
+        "message-evidence",
+        "--compact",
+    ]);
+    assert!(evidence.status.success());
+    let evidence: Value = serde_json::from_slice(&evidence.stdout).unwrap();
+    assert_eq!(evidence["data"]["schema"], "sesskit.message-evidence/v1");
+    let messages = evidence["data"]["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[0]["origin"], "human");
+    assert_eq!(messages[0]["native_message_id"], "m1");
+    assert_eq!(messages[1]["native_message_id"], "m2");
+    assert_eq!(messages[2]["native_message_id"], "m2");
+    assert_eq!(messages[2]["seq"], 3);
+    assert!(messages[2]["native_part_id"].is_null());
+    let unsupported = run_cli(&[
+        "read-history",
+        "--runtime",
+        "codex",
+        "--id",
+        "any",
+        "--path",
+        pi_file.to_str().unwrap(),
+        "--view",
+        "message-evidence",
+        "--compact",
+    ]);
+    assert_eq!(unsupported.status.code(), Some(1));
+    let unsupported: Value = serde_json::from_slice(&unsupported.stdout).unwrap();
+    assert_eq!(unsupported["error"]["code"], "unsupported");
 
     // 7. skills
     let sk = run_cli(&[

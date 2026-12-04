@@ -236,6 +236,12 @@ from the immutable source revision and the default application path, preserving
 first-prompt filtering and transcript ordering. Runtime inclusion can differ
 from the archived scanners; check membership separately from event coverage.
 
+When selecting human input for a corpus, prefer the opt-in
+[message evidence view](LISTING_CLI_EXPORT_KNOWLEDGE_BASE.md#read-a-known-history-directly)
+where `message_evidence` is true. Group fragments using the exact history and
+native record ID; use sequence numbers only for snapshot order. Do not treat a
+missing source ID or a plain transcript as proof of origin.
+
 ## Capability matrix
 
 The matrix below describes the archived Python interface. Query Rust
