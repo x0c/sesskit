@@ -149,9 +149,15 @@ On the same 18.8 MiB history, five alternating cold `stream --once` runs had
 medians of 31.67 and 32.43 ms; `show` and `share` were also within 1.5%.
 
 These three slices exercise a branch-based JSONL history, SQLite revisions,
-and appended JSONL. The public activity, paging, and native-feed contracts
-are separate work: migrate independent search, observation and analysis paths
-when their evidence and packaging gates pass. This avoids a bulk port of
+and appended JSONL. A history transcript and cursor do not imply a typed
+activity or incremental activity API. Rust `describe` reports only capabilities
+reachable through the current public interfaces; `history_follow` separately
+describes read-only observation of persisted history. Keep `typed_activity`,
+`incremental_reading`, `message_origin`, and structured interaction support
+false until available through their public contracts. Internal event types or
+fields in the archived Python package do not make the Rust flags true.
+Migrate independent search, observation and analysis paths when their evidence
+and packaging gates pass. This avoids a bulk port of
 dormant APIs or a new service whose cost only appears at deployment.
 
 ### Cross-runtime structure

@@ -217,7 +217,30 @@ report's counts; it is not proof that no history exists outside the scan scope.
 Handled read failures are identified by type, without dumping private paths or
 native content. For the stable CLI envelope use `python -m sesskit` instead.
 
+## Native CLI for search and export intake
+
+Use a pinned Rust build that advertises `read-history --view transcript`:
+
+```sh
+sesskit list --fields runtime,id,cwd,title,mtime,history_path,first_user --compact
+sesskit read-history --runtime "$runtime" --id "$id" --path "$history_path" \
+  --view transcript --limit-events 80 --compact
+```
+
+Use the explicit `first_user` excerpt when the first input matters, and keep
+an empty value distinct from the last-user preview. Direct transcripts use the
+selected native history even when it falls outside the discovery window. The
+cap bounds returned events, not bytes parsed. Consumers can use these reads
+without importing Python SessKit. Acceptance includes a clean installation
+from the immutable source revision and the default application path, preserving
+first-prompt filtering and transcript ordering. Runtime inclusion can differ
+from the archived scanners; check membership separately from event coverage.
+
 ## Capability matrix
+
+The matrix below describes the archived Python interface. Query Rust
+`sesskit describe` for current capabilities: `history_follow` does not imply
+public typed activity, message origin, or an incremental activity reader.
 
 Capabilities describe verified adapter support, not a guarantee that every
 session contains the data. No means unsupported or unverified, not evidence that

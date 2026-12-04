@@ -64,7 +64,24 @@ fn version_and_describe_contracts() {
     let djson: Value = serde_json::from_slice(&dcmd.stdout).unwrap();
     assert_eq!(djson["ok"], true);
     assert_eq!(djson["data"]["commands"].as_array().unwrap().len(), 15);
-    assert_eq!(djson["data"]["runtimes"].as_array().unwrap().len(), 7);
+    let runtimes = djson["data"]["runtimes"].as_array().unwrap();
+    assert_eq!(runtimes.len(), 7);
+    for runtime in runtimes {
+        let flags = &runtime["capabilities"];
+        assert_eq!(flags["history_follow"], true);
+        for flag in [
+            "typed_activity",
+            "incremental_reading",
+            "message_origin",
+            "structured_questions",
+        ] {
+            assert_eq!(flags[flag], false, "{} {flag}", runtime["id"]);
+        }
+    }
+    let by_id = |id: &str| &runtimes.iter().find(|r| r["id"] == id).unwrap()["capabilities"];
+    assert_eq!(by_id("codex")["native_turn_boundaries"], true);
+    assert_eq!(by_id("pi")["performance_data"], false);
+    assert_eq!(by_id("antigravity")["usage_data"], true);
 
     let dunknown = run_cli(&["describe", "does-not-exist"]);
     assert_eq!(dunknown.status.code(), Some(3));
