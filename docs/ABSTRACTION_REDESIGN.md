@@ -175,6 +175,8 @@ attachments without a native human marker. Cursor matched the old conversation
 on ten stable histories; the same 20.9 MiB store measured 20.50 → 20.76 ms
 across seven alternating `read-history` runs. Claude acceptance used a fixture
 with both native human steering and a queued attachment without human evidence.
+A later include-missing-cwd scan found two local interrupted Claude histories;
+ordered visible messages matched the archived reader on both exact paths.
 On twelve
 stable Codex histories, ordered text and timestamps matched the prior reader
 and 265 selected messages carried native IDs. The 25.3 MiB read median was
