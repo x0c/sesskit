@@ -361,7 +361,19 @@ avoid wide discovery; Codex/Claude history follow remembers a byte boundary
 and reads a validated suffix, and the other families skip unchanged snapshots.
 The native verifier marks absent samples unverified and compares ordered plain
 text against events with a stability check. It does not yet replace the prior
-full typed-activity/reader parity gate.
+full typed-activity/reader parity gate. On macOS ARM64, the installed build
+passed the overwrite, quota-event, usage-selector, byte-budget, and reset
+reproductions. Format, strict Clippy, the release build, and 46 Rust tests passed.
+The installed `verify --sample 10` read 51 histories across six runtimes with
+zero projection failures; Claude had no sample and was marked unverified.
+
+An alternating follow-up benchmark of the previous Rust install and the repair
+build measured a full Codex ID at `--limit 200` at 1.81 s / 581 MiB before and
+19 ms / 6 MiB after on the same reference, returning one message in both.
+A 501-row cross-runtime scan used less CPU (19.22 s to 12.23 s in one run), but
+its latency still exceeded the published Python build in that comparison.
+The listing results differ in membership and fields, so this is a workload
+comparison, not exact parity or a language-only benchmark.
 
 The source build remains distinct from the published Python wheel. Native
 host-feed ingestion, complete typed activity and paging parity, and usage
