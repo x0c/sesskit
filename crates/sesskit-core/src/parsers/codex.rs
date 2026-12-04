@@ -451,78 +451,84 @@ impl RuntimeParser for CodexParser {
         history_path: &str,
         include_errors: bool,
     ) -> Result<Vec<ConversationMessage>, ApiError> {
-        let bytes = std::fs::read(history_path).map_err(|e| {
-            ApiError::not_found(format!(
-                "cannot read Codex session history {}: {e}",
-                history_path
-            ))
-        })?;
-        let mut messages: Vec<ConversationMessage> = Vec::new();
+        read_messages(history_path, include_errors, |message, _| message)
+    }
+}
 
-        for line in jsonl::lines(&bytes, 0) {
-            let Some(entry) = sesskit_stats::projection::listing_value(line, "codex_list") else {
-                continue;
-            };
-            let Some(payload) = entry.get("payload").filter(|p| p.is_object()) else {
-                continue;
-            };
-            let ts = parse_json_timestamp(entry.get("timestamp"));
-            let u_txt = user_message_text(&entry);
-            if !u_txt.is_empty() {
-                if messages
-                    .last()
-                    .is_none_or(|m| m.role != "user" || m.text != u_txt)
-                {
-                    messages.push(ConversationMessage {
-                        role: "user",
-                        text: u_txt,
-                        timestamp: ts,
-                    });
-                }
-                continue;
-            }
-            let a_txt = assistant_message_text(&entry);
-            if !a_txt.is_empty() {
-                if messages
-                    .last()
-                    .is_none_or(|m| m.role != "assistant" || m.text != a_txt)
-                {
-                    messages.push(ConversationMessage {
-                        role: "assistant",
-                        text: a_txt,
-                        timestamp: ts,
-                    });
-                }
-                continue;
-            }
-            if entry.get("type").and_then(Value::as_str) == Some("event_msg") {
-                let pt = payload.get("type").and_then(Value::as_str).unwrap_or("");
-                if pt == "task_complete" {
-                    let mut text = payload
-                        .get("last_agent_message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    if text.is_empty() && include_errors {
-                        if let Some(err_txt) = task_complete_error_text(payload) {
-                            text = err_txt;
-                        }
-                    }
-                    if !text.is_empty()
-                        && messages
-                            .last()
-                            .is_none_or(|m| m.role != "assistant" || m.text != text)
-                    {
-                        messages.push(ConversationMessage {
-                            role: "assistant",
-                            text,
-                            timestamp: ts,
-                        });
-                    }
+/// Project one locally resolved session through the same plain-message filter
+/// for callers that need either text alone or the native message record ID.
+pub(crate) fn read_messages<T>(
+    path: &str,
+    include_errors: bool,
+    mut project: impl FnMut(ConversationMessage, crate::activity::Record<'_>) -> T,
+) -> Result<Vec<T>, ApiError> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        ApiError::not_found(format!("cannot read Codex session history {path}: {e}"))
+    })?;
+    let mut messages = Vec::new();
+    let mut previous: Option<(ConversationMessage, Option<String>)> = None;
+    for line in jsonl::lines(&bytes, 0) {
+        let Some(entry) = sesskit_stats::projection::listing_value(line, "codex_list") else {
+            continue;
+        };
+        let Some(payload) = entry.get("payload").filter(|p| p.is_object()) else {
+            continue;
+        };
+        let user = user_message_text(&entry);
+        let (role, text) = if !user.is_empty() {
+            ("user", user)
+        } else {
+            let mut assistant = assistant_message_text(&entry);
+            if assistant.is_empty()
+                && entry["type"] == "event_msg"
+                && payload["type"] == "task_complete"
+            {
+                assistant = payload["last_agent_message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                if assistant.is_empty() && include_errors {
+                    assistant = task_complete_error_text(payload).unwrap_or_default();
                 }
             }
+            ("assistant", assistant)
+        };
+        if text.is_empty()
+            || previous
+                .as_ref()
+                .is_some_and(|(prior, _)| prior.role == role && prior.text == text)
+        {
+            continue;
         }
-        Ok(messages)
+        let native_message_id = if entry["type"] == "response_item" && payload["type"] == "message"
+        {
+            payload["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let message = ConversationMessage {
+            role,
+            text,
+            timestamp: parse_json_timestamp(entry.get("timestamp")),
+        };
+        if let Some((message, id)) = previous.replace((message, native_message_id)) {
+            messages.push(project(message, codex_record(id.as_deref())));
+        }
+    }
+    if let Some((message, id)) = previous {
+        messages.push(project(message, codex_record(id.as_deref())));
+    }
+    Ok(messages)
+}
+
+fn codex_record(id: Option<&str>) -> crate::activity::Record<'_> {
+    crate::activity::Record {
+        family: "codex_rollout_message",
+        message_id: id,
+        part_id: None,
     }
 }

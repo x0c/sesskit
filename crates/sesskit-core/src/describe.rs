@@ -155,6 +155,7 @@ pub const RUNTIMES: &[RuntimeDescriptor] = &[
         id: "codex",
         display_name: "Codex CLI",
         capabilities: RuntimeCapabilities {
+            message_evidence: true,
             native_turn_boundaries: true,
             usage_data: true,
             conversation_include_errors: true,

@@ -84,7 +84,8 @@ fn version_and_describe_contracts() {
     assert_eq!(by_id("antigravity")["usage_data"], true);
     assert_eq!(by_id("pi")["message_evidence"], true);
     assert_eq!(by_id("opencode")["message_evidence"], true);
-    assert_eq!(by_id("codex")["message_evidence"], false);
+    assert_eq!(by_id("codex")["message_evidence"], true);
+    assert_eq!(by_id("cursor")["message_evidence"], false);
 
     let dunknown = run_cli(&["describe", "does-not-exist"]);
     assert_eq!(dunknown.status.code(), Some(3));
@@ -245,6 +246,40 @@ fn codex_follow_commits_terminal_evidence_only_at_a_record_boundary() {
         assert_eq!(shown["data"]["history_path"], path.to_str().unwrap());
         let _ = fs::remove_dir_all(&home);
     }
+}
+
+#[test]
+fn codex_message_evidence_keeps_only_native_message_ids() {
+    let dir = make_temp_home("codex-message-evidence");
+    let path = dir.join("rollout.jsonl");
+    write_jsonl(
+        &path,
+        &[
+            json!({"type":"response_item","payload":{"type":"message","id":"input-id","role":"user","content":[{"type":"input_text","text":"Question"}]}}),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"Question"}}),
+            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-id","last_agent_message":"Reply"}}),
+        ],
+    );
+    let out = run_cli(&[
+        "read-history",
+        "--runtime",
+        "codex",
+        "--id",
+        "session-id",
+        "--path",
+        path.to_str().unwrap(),
+        "--view",
+        "message-evidence",
+    ]);
+    assert!(out.status.success());
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let messages = body["data"]["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["native_message_id"], "input-id");
+    assert_eq!(messages[0]["origin"], "human");
+    assert_eq!(messages[1]["text"], "Reply");
+    assert!(messages[1]["native_message_id"].is_null());
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -612,7 +647,7 @@ fn full_14_command_isolated_lifecycle() {
     let unsupported = run_cli(&[
         "read-history",
         "--runtime",
-        "codex",
+        "cursor",
         "--id",
         "any",
         "--path",

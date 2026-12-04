@@ -58,17 +58,14 @@ pub struct MessageEvidence {
     pub native_part_id: Option<String>,
 }
 
-impl Event<'_> {
-    fn into_message_evidence(self, seq: usize, include_errors: bool) -> Option<MessageEvidence> {
-        let source = self.source;
-        let origin = matches!(&self.kind, Kind::UserText { .. }).then_some("human");
-        let message = self.into_conversation(include_errors)?;
-        Some(MessageEvidence {
+impl MessageEvidence {
+    fn from_message(seq: usize, message: ConversationMessage, source: Record<'_>) -> Self {
+        Self {
             seq,
             role: message.role,
             text: message.text,
             timestamp: message.timestamp,
-            origin,
+            origin: (message.role == "user").then_some("human"),
             source_family: source.family,
             native_message_id: source
                 .message_id
@@ -78,8 +75,11 @@ impl Event<'_> {
                 .part_id
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned),
-        })
+        }
     }
+}
+
+impl Event<'_> {
     pub(crate) fn into_conversation(self, include_errors: bool) -> Option<ConversationMessage> {
         let (role, text) = match self.kind {
             Kind::UserText { source, normalized } => ("user", normalized.unwrap_or(source)),
@@ -102,17 +102,29 @@ pub fn read_message_evidence(
     path: &str,
     include_errors: bool,
 ) -> Result<Vec<MessageEvidence>, crate::ApiError> {
-    use crate::parsers::{opencode::history, pi};
+    use crate::parsers::{codex, opencode::history, pi};
 
     if id.trim().is_empty() {
         return Err(crate::ApiError::usage(
             "message evidence requires a full native session ID",
         ));
     }
+    if runtime == "codex" {
+        let mut seq = 0;
+        return codex::read_messages(path, include_errors, |message, source| {
+            seq += 1;
+            MessageEvidence::from_message(seq, message, source)
+        });
+    }
     let mut messages = Vec::new();
     let visit = |event: Event<'_>| {
-        if let Some(message) = event.into_message_evidence(messages.len() + 1, include_errors) {
-            messages.push(message);
+        let source = event.source;
+        if let Some(message) = event.into_conversation(include_errors) {
+            messages.push(MessageEvidence::from_message(
+                messages.len() + 1,
+                message,
+                source,
+            ));
         }
     };
     match runtime {

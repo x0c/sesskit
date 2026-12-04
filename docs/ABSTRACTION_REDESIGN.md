@@ -165,7 +165,13 @@ missing, report null rather than claiming an ordinal survives replay. On
 seven stable histories each for Pi and OpenCode, repeated native reads matched
 and all visible text matched the archived conversation API. This verifies
 message selection and native grouping on those paths; the projection does not
-provide turns, relations, or a live feed.
+provide turns, relations, or a live feed. Codex reuses the same visible-message
+reader as plain conversation. Its transcript includes multiple native event
+families; a response-item ID is a message ID only when the selected row is a
+native message, and a terminal `turn_id` is never used as one. On twelve
+stable Codex histories, ordered text and timestamps matched the prior reader
+and 265 selected messages carried native IDs. The 25.3 MiB read median was
+28.67 → 28.75 ms across five alternating runs.
 This avoids a bulk port of
 dormant APIs or a new service whose cost only appears at deployment.
 
