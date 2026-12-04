@@ -10,8 +10,11 @@ pub mod envelope;
 pub mod models;
 pub mod parsers;
 pub mod paths;
+pub mod skills;
 pub mod stats;
 pub mod timeutil;
+pub mod transcript;
+pub mod verify;
 
 pub use envelope::{
     err, ok, render_json, ApiError, Envelope, ErrorBody, Meta, API_VERSION, EXIT_AMBIGUOUS,

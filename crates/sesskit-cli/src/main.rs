@@ -10,8 +10,11 @@ use sesskit_core::commands::{
     run_export, run_list, run_search, run_show, ExportQuery, ListQuery, SearchQuery, ShowQuery,
 };
 use sesskit_core::describe::{describe_all, describe_command};
+use sesskit_core::skills::{run_skills, SkillsQuery};
 use sesskit_core::stats::{build_stats_ledger, StatsGroupBy, StatsQuery};
 use sesskit_core::timeutil::parse_time_bound;
+use sesskit_core::transcript::{run_share, ShareQuery};
+use sesskit_core::verify::{run_verify, VerifyQuery};
 use sesskit_core::{err, ok, render_json, ApiError, EXIT_ERROR, EXIT_OK, EXIT_USAGE, TOOL_VERSION};
 
 const STATS_DEFAULT_SINCE_SECONDS: f64 = 7.0 * 86_400.0;
@@ -51,25 +54,16 @@ enum Commands {
     /// Show windowed active-time ledger per session or per project (read-only, 7-day default)
     Stats(StatsArgs),
     /// Inspect or summarize normalized skill invocations across runtimes
-    Skills {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        _rest: Vec<String>,
-    },
+    Skills(SkillsArgs),
     /// Export unified transcript events (thinking + tool calls)
-    Share {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        _rest: Vec<String>,
-    },
+    Share(ShareArgs),
     /// Read-only JSONL message events with automatic history degradation
     Stream {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         _rest: Vec<String>,
     },
     /// Run conformance + real-history parity checks over local sessions
-    Verify {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        _rest: Vec<String>,
-    },
+    Verify(VerifyArgs),
     /// Show the installed SessKit package version (offline; no history scan)
     Version(VersionArgs),
     /// Check or upgrade this SessKit installation; writes no session history
@@ -219,6 +213,88 @@ struct ExportArgs {
     /// Write exported JSON envelope atomically to a file
     #[arg(long)]
     out: Option<PathBuf>,
+    /// Override home directory for session discovery (testing/isolation)
+    #[arg(long)]
+    home: Option<PathBuf>,
+    /// Single-line compact JSON output
+    #[arg(long)]
+    compact: bool,
+    /// Single-line JSON output (same as --compact)
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct ShareArgs {
+    /// Session reference (runtime:id, full id, or unique prefix)
+    session: String,
+    /// Per-runtime scan depth for reference resolution (default 200)
+    #[arg(long, default_value_t = 200)]
+    limit: usize,
+    /// Write unified transcript JSON atomically to a file
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Keep sessions whose project directory was deleted
+    #[arg(long)]
+    include_missing_cwd: bool,
+    /// Override home directory for session discovery (testing/isolation)
+    #[arg(long)]
+    home: Option<PathBuf>,
+    /// Single-line compact JSON output
+    #[arg(long)]
+    compact: bool,
+    /// Single-line JSON output (same as --compact)
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct SkillsArgs {
+    /// Optional session reference (omit to scan and summarize across sessions)
+    session: Option<String>,
+    /// Limit scan to one runtime
+    #[arg(long)]
+    runtime: Option<String>,
+    /// Filter by trigger kind (explicit, auto, unknown)
+    #[arg(long)]
+    trigger: Option<String>,
+    /// Summary or invocations detail mode
+    #[arg(long, default_value = "summary")]
+    detail: String,
+    /// Start time bound
+    #[arg(long)]
+    since: Option<String>,
+    /// End time bound
+    #[arg(long)]
+    until: Option<String>,
+    /// Per-runtime scan depth (default 50)
+    #[arg(long, default_value_t = 50)]
+    limit: usize,
+    /// Keep sessions whose project directory was deleted
+    #[arg(long)]
+    include_missing_cwd: bool,
+    /// Override home directory for session discovery (testing/isolation)
+    #[arg(long)]
+    home: Option<PathBuf>,
+    /// Single-line compact JSON output
+    #[arg(long)]
+    compact: bool,
+    /// Single-line JSON output (same as --compact)
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct VerifyArgs {
+    /// Limit verification to one or more runtimes
+    #[arg(long)]
+    runtime: Vec<String>,
+    /// Max sessions to sample per runtime (default 200)
+    #[arg(long, default_value_t = 200)]
+    sample: i64,
+    /// Keep sessions whose project directory was deleted
+    #[arg(long)]
+    include_missing_cwd: bool,
     /// Override home directory for session discovery (testing/isolation)
     #[arg(long)]
     home: Option<PathBuf>,
@@ -404,6 +480,62 @@ fn cmd_export(args: &ExportArgs) -> Result<(serde_json::Value, bool), ApiError> 
     Ok((run_export(&query)?, compact))
 }
 
+fn cmd_share(args: &ShareArgs) -> Result<(serde_json::Value, bool), ApiError> {
+    let compact = args.compact || args.json;
+    let query = ShareQuery {
+        home: resolve_home(args.home.clone())?,
+        session_ref: args.session.clone(),
+        limit: args.limit,
+        include_missing_cwd: args.include_missing_cwd,
+        compact,
+        out: args.out.clone(),
+    };
+    Ok((run_share(&query)?, compact))
+}
+
+fn cmd_skills(args: &SkillsArgs) -> Result<(serde_json::Value, bool), ApiError> {
+    let compact = args.compact || args.json;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let since = match &args.since {
+        Some(raw) => Some(parse_time_bound(raw, false, now)?),
+        None => None,
+    };
+    let until = match &args.until {
+        Some(raw) => Some(parse_time_bound(raw, true, now)?),
+        None => None,
+    };
+    let query = SkillsQuery {
+        home: resolve_home(args.home.clone())?,
+        session_ref: args.session.clone(),
+        runtime: args.runtime.clone(),
+        trigger: args.trigger.clone(),
+        detail: args.detail.clone(),
+        since,
+        until,
+        limit: args.limit,
+        include_missing_cwd: args.include_missing_cwd,
+    };
+    Ok((run_skills(&query)?, compact))
+}
+
+fn cmd_verify(args: &VerifyArgs) -> Result<(serde_json::Value, bool, i32), ApiError> {
+    if args.sample < 0 {
+        return Err(ApiError::usage("--sample must be zero or greater"));
+    }
+    let compact = args.compact || args.json;
+    let query = VerifyQuery {
+        home: resolve_home(args.home.clone())?,
+        runtimes: args.runtime.clone(),
+        sample: args.sample as usize,
+        include_missing_cwd: args.include_missing_cwd,
+    };
+    let (report, passed) = run_verify(&query)?;
+    Ok((report, compact, if passed { EXIT_OK } else { EXIT_ERROR }))
+}
+
 fn cmd_version(args: &VersionArgs) -> Result<(serde_json::Value, bool), ApiError> {
     Ok((
         serde_json::json!({
@@ -513,6 +645,25 @@ fn main() -> ExitCode {
         },
     };
 
+    if let Commands::Verify(args) = &cli.command {
+        return match cmd_verify(args) {
+            Ok((data, compact, code)) => {
+                let env = ok(data);
+                match render_json(&env, compact) {
+                    Ok(text) => {
+                        println!("{text}");
+                        ExitCode::from(code as u8)
+                    }
+                    Err(e) => {
+                        eprintln!("sesskit: failed to serialize response: {e}");
+                        ExitCode::from(EXIT_ERROR as u8)
+                    }
+                }
+            }
+            Err(e) => emit_err(&e, compact_fallback),
+        };
+    }
+
     let result = match &cli.command {
         Commands::List(args) => cmd_list(args),
         Commands::Search(args) => cmd_search(args),
@@ -521,9 +672,9 @@ fn main() -> ExitCode {
         Commands::Describe(args) => cmd_describe(args),
         Commands::Stats(args) => cmd_stats(args),
         Commands::Export(args) => cmd_export(args),
-        Commands::Share { .. } => Err(not_migrated("share", "M3")),
-        Commands::Skills { .. } => Err(not_migrated("skills", "M3")),
-        Commands::Verify { .. } => Err(not_migrated("verify", "M3")),
+        Commands::Share(args) => cmd_share(args),
+        Commands::Skills(args) => cmd_skills(args),
+        Commands::Verify(_) => unreachable!(),
         Commands::Usage { .. } => Err(not_migrated("usage", "M4")),
         Commands::Performance { .. } => Err(not_migrated("performance", "M4")),
         Commands::Stream { .. } => Err(not_migrated("stream", "M4")),

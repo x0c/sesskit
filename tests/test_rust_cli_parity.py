@@ -311,3 +311,135 @@ def test_live_list_and_show_parity(runtime: str) -> None:
         rs_msgs = json.loads(_run_rs("show", target, "--full", *extra).stdout)["data"]["messages"]
         assert [(m["role"], m["text"]) for m in rs_msgs] == [(m["role"], m["text"]) for m in py_msgs]
 
+
+def test_share_skills_verify_isolated_fixtures(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    pi_file = tmp_path / ".pi" / "agent" / "sessions" / "proj" / "2026-12-04_pi-rich.jsonl"
+    _write_jsonl(
+        pi_file,
+        [
+            {"type": "session", "id": "pi-rich-77777777", "cwd": str(proj), "timestamp": "2026-12-04T02:00:00Z"},
+            {
+                "type": "message",
+                "id": "m1",
+                "parentId": None,
+                "timestamp": "2026-12-04T02:00:01Z",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": '<skill name="doc-update" location="/skills/doc-update/SKILL.md">body</skill>\nPlease update docs',
+                        }
+                    ],
+                },
+            },
+            {
+                "type": "message",
+                "id": "m2",
+                "parentId": "m1",
+                "timestamp": "2026-12-04T02:00:02Z",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "toolUse",
+                    "content": [
+                        {"type": "thinking", "thinking": "checking skill docs"},
+                        {
+                            "type": "toolCall",
+                            "id": "call_1",
+                            "name": "read_file",
+                            "arguments": {"path": "/skills/auto-helper/SKILL.md"},
+                        },
+                    ],
+                },
+            },
+            {
+                "type": "message",
+                "id": "m3",
+                "parentId": "m2",
+                "timestamp": "2026-12-04T02:00:03Z",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "call_1",
+                    "isError": False,
+                    "content": "skill instructions",
+                },
+            },
+            {
+                "type": "message",
+                "id": "m4",
+                "parentId": "m3",
+                "timestamp": "2026-12-04T02:00:04Z",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "stop",
+                    "content": [{"type": "text", "text": "Docs updated."}],
+                },
+            },
+        ],
+    )
+
+    # share inline + --out + clobber refusal
+    rs_share = _run_rs("share", "pi:pi-rich-77777777", "--home", str(tmp_path), "--compact")
+    assert rs_share.returncode == 0
+    sdata = json.loads(rs_share.stdout)["data"]
+    assert sdata["schema"] == "sesskit.transcript/v1"
+    assert sdata["counts"] == {
+        "assistant_message": 1,
+        "thinking": 1,
+        "tool_call": 1,
+        "tool_result": 1,
+        "user_message": 1,
+    }
+    assert [e["seq"] for e in sdata["events"]] == [1, 2, 3, 4, 5]
+
+    share_out = tmp_path / "share.json"
+    rs_share_out = _run_rs("share", "pi:pi-rich-77777777", "--out", str(share_out), "--home", str(tmp_path))
+    assert rs_share_out.returncode == 0
+    assert json.loads(rs_share_out.stdout)["data"]["events_omitted"] is True
+    assert share_out.is_file()
+    rs_share_clobber = _run_rs("share", "pi:pi-rich-77777777", "--out", str(pi_file), "--home", str(tmp_path))
+    assert rs_share_clobber.returncode == 2
+
+    # skills single-session + scan summary + trigger filter
+    rs_sk = _run_rs("skills", "pi:pi-rich-77777777", "--home", str(tmp_path), "--compact")
+    assert rs_sk.returncode == 0
+    sk_data = json.loads(rs_sk.stdout)["data"]
+    assert sk_data["schema"] == "sesskit.skills/v1"
+    assert sk_data["state"] == "available"
+    by_name = {i["name"]: i for i in sk_data["invocations"]}
+    assert by_name["doc-update"]["trigger"] == "explicit"
+    assert by_name["doc-update"]["detection"] == "attached"
+    assert by_name["auto-helper"]["trigger"] == "auto"
+    assert by_name["auto-helper"]["detection"] == "file_read"
+
+    rs_sk_auto = _run_rs("skills", "--trigger", "auto", "--detail", "invocations", "--home", str(tmp_path), "--compact")
+    assert rs_sk_auto.returncode == 0
+    auto_data = json.loads(rs_sk_auto.stdout)["data"]
+    assert auto_data["total_invocations"] == 1
+    assert auto_data["invocations"][0]["name"] == "auto-helper"
+
+    # verify isolated + invalid sample usage error
+    rs_v_bad = _run_rs("verify", "--sample", "-1", "--home", str(tmp_path))
+    assert rs_v_bad.returncode == 2
+    assert json.loads(rs_v_bad.stdout)["error"]["code"] == "usage_error"
+
+    rs_v = _run_rs("verify", "--sample", "10", "--home", str(tmp_path), "--compact")
+    assert rs_v.returncode == 0
+    v_data = json.loads(rs_v.stdout)["data"]
+    assert v_data["passed"] is True
+    assert v_data["totals"]["loaded"] == 1
+    assert v_data["totals"]["events"] == 5
+    assert v_data["totals"]["skills"] == 2
+
+
+def test_verify_live_all_runtimes_smoke() -> None:
+    rs = _run_rs("verify", "--sample", "5", "--compact")
+    assert rs.returncode == 0
+    payload = json.loads(rs.stdout)
+    assert payload["ok"] is True
+    assert payload["data"]["passed"] is True
+    assert payload["data"]["totals"]["failures"] == 0
+
+
