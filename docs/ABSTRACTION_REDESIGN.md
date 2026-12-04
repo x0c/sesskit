@@ -191,6 +191,20 @@ comparison matched the archived relation sets on 30 stable histories: 21
 links in ten Pi sessions, no links in ten Codex and ten Cursor sessions.
 Fixtures cover positive Codex, Claude and Cursor shapes, including Cursor
 metadata visible only in the WAL. There were no live Claude samples.
+The next cutover gate is the activity reader used for controlling an existing
+run. One returned revision must pair the ordered typed events, normalized
+turn ranges, native terminal evidence, and reader generation. Keep user
+origin and native message/turn identity distinct from a host's run markers.
+An observed finish for a different turn, an injected marker, or a token
+counter is not completion evidence for the selected run. A generation change
+invalidates a previously recorded baseline even if the buffered event list is
+empty. Verify cold start, append, resumed cursor, rewrite, and mixed inputs;
+also verify structured interaction and error evidence plus preserved tool
+correlation. The current message, relation and stream views don't substitute
+for this revision contract. Hosts keep their own marker and notification
+policy. Use the archived reader and the installed public consumer's
+correlation tests as independent oracles before switching the default.
+
 This avoids a bulk port of dormant APIs or a new service whose cost only
 appears at deployment.
 

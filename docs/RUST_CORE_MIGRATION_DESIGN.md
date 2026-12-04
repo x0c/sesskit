@@ -400,7 +400,14 @@ existing compatible pins until their owners can verify a native replacement.
 | CLI listings and transcript intake | Preserve the first real user prompt, history identity, errors, session relationships where used, and transcript origin. A last-message excerpt cannot stand in for first-prompt provenance. |
 | Typed session control and rich history | Expose ordered typed activity, native turn outcomes and completion identity, terminal errors, refresh/signatures, message/tool correlation, interaction requests, and page/resume consistency; compare through the installed consumer path. |
 | Host-supplied live observations | Consume native feed frames, preserve partial/final event identity, and degrade to historical reads without losing evidence or treating unknown outcomes as complete. |
-| Packaging | Verify the immutable native archive and digest from independent installation paths. Remove Python wheel dependencies and legacy setup routes only after the consumer's default path and fixtures pass. |
+| Packaging | Verify the immutable native artifact or locked source revision from independent installation paths. Inspect the installed dependency graph, including extras and transitive pins. Remove Python wheel dependencies and legacy setup routes only after the consumer's default path and fixtures pass. |
+
+A read-only integration has passed its fresh-install and default-path gates
+with native list/transcript intake and no Python SessKit installed. A separate
+bounded sampling integration uses native message and relation evidence and
+passes with Python site packages disabled. Its optional execution controller
+still installs the archived wheel through a history extra; the sampler result
+does not close that transitive packaging gate.
 
 `share` and `stream` v1 cover parts of these contracts. They do not provide the
 Python activity/turn/reader interfaces or the host feed normalizer. Preserve
