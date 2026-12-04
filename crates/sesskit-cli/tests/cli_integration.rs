@@ -378,6 +378,26 @@ fn full_14_command_isolated_lifecycle() {
     let found: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(found["data"]["count"], 1);
     assert_eq!(found["data"]["sessions"][0]["id"], "pi-rich-77777777");
+    let raw = run_cli(&[
+        "list",
+        "--runtime",
+        "pi",
+        "--fields",
+        "id,first_user,history_path",
+        "--home",
+        &home_s,
+        "--compact",
+    ]);
+    let payload: Value = serde_json::from_slice(&raw.stdout).unwrap();
+    assert_eq!(
+        payload["data"]["sessions"][0]["first_user"],
+        "Please update docs"
+    );
+    assert_eq!(
+        payload["data"]["sessions"][0]["history_path"],
+        pi_file.to_str().unwrap()
+    );
+    assert!(listed["data"]["sessions"][0].get("first_user").is_none());
 
     // 4. show --include-errors + --out + history overwrite refusal
     let show_no = run_cli(&["show", "codex:codex-err-4444", "--full", "--home", &home_s]);
@@ -499,6 +519,26 @@ fn full_14_command_isolated_lifecycle() {
     assert_eq!(events[3]["id"], "call_1");
     assert_eq!(events[4]["text"], "After tool");
     assert_eq!(events[5]["call_id"], "call_1");
+    let direct = run_cli(&[
+        "read-history",
+        "--runtime",
+        "pi",
+        "--id",
+        "pi-rich-77777777",
+        "--path",
+        pi_file.to_str().unwrap(),
+        "--view",
+        "transcript",
+        "--limit-events",
+        "4",
+    ]);
+    assert!(direct.status.success());
+    let direct: Value = serde_json::from_slice(&direct.stdout).unwrap();
+    assert_eq!(direct["data"]["schema"], "sesskit.transcript/v1");
+    assert_eq!(direct["data"]["events"].as_array().unwrap(), &events[..4]);
+    assert_eq!(direct["data"]["total"], 7);
+    assert_eq!(direct["data"]["count"], 4);
+    assert_eq!(direct["data"]["truncated"], true);
     let plain = run_cli(&[
         "read-history",
         "--runtime",

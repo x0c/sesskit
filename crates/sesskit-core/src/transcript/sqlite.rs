@@ -9,7 +9,6 @@ use serde_json::Value;
 
 use super::{Sink, TranscriptEvent};
 use crate::envelope::ApiError;
-use crate::models::SessionInfo;
 use crate::parsers::{cursor, opencode::history};
 
 fn unreadable(e: impl std::fmt::Display) -> ApiError {
@@ -32,26 +31,22 @@ pub(super) fn tool_input(raw: &Value) -> Option<Value> {
 }
 
 pub(super) fn opencode_events(
-    session: &SessionInfo,
+    path: &str,
+    id: &str,
     keep_output: bool,
 ) -> Result<Vec<TranscriptEvent>, ApiError> {
     let mut sink = Sink::new(keep_output);
-    history::visit_history(
-        Path::new(&session.path),
-        &session.id,
-        history::Detail::Transcript,
-        |event| {
-            sink.push_activity(event);
-        },
-    )?;
+    history::visit_history(Path::new(path), id, history::Detail::Transcript, |event| {
+        sink.push_activity(event);
+    })?;
     Ok(sink.events)
 }
 
 pub(super) fn cursor_events(
-    session: &SessionInfo,
+    path: &str,
     keep_output: bool,
 ) -> Result<Vec<TranscriptEvent>, ApiError> {
-    let (dir, path) = cursor::history_paths(Path::new(&session.path));
+    let (dir, path) = cursor::history_paths(Path::new(path));
     let mut sink = Sink::new(keep_output);
     if let Err(error) = cursor_store(&path, &mut sink) {
         let prompts = cursor::prompt_history(&dir);

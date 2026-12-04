@@ -74,6 +74,11 @@ recency, and trims to the requested top N. The `--compact` flag selects the
 dense print form. Field selection (`--fields`) projects each session payload
 without changing scan semantics.
 
+List callers can opt in to the bounded `first_user` field with `--fields`.
+It contains the scanner's first evidenced human prompt excerpt (up to 300
+characters). Missing evidence yields an empty excerpt, never a substitute
+from the latest prompt or title. Existing default fields remain unchanged.
+
 ### Search flow
 
 `cmd_search()` reuses the scan map, scores title plus snippet matches per
@@ -103,7 +108,13 @@ The standard envelope carries the ordered plain conversation in
 `show`. It performs no discovery, cwd filtering, resume quota, or history
 writes. Use the full native ID for shared databases; file-backed readers
 select by the supplied path. Missing or unreadable history returns an error.
-This route has no session metadata, typed activity, or live-feed attachment.
+For an existing locator, `--view transcript` selects the same ordered v1
+records as `share` without discovering the session or exporting metadata.
+`--limit-events N` returns a prefix and reports the total and whether events
+were omitted. The count reflects the decoded transcript; it does not limit
+native input bytes read. A finite prefix makes search and export intake
+smaller without assigning new event identities or claiming a live feed.
+Neither view adds session metadata, typed activity, or native attachment.
 
 ### Export flow
 

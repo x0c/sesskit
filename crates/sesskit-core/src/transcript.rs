@@ -52,7 +52,7 @@ pub struct TranscriptEvent {
 }
 
 impl TranscriptEvent {
-    pub(crate) fn into_json(self) -> Value {
+    pub fn into_json(self) -> Value {
         let mut object = serde_json::Map::new();
         object.insert("type".into(), self.event_type.into());
         object.insert("seq".into(), self.seq.into());
@@ -602,22 +602,31 @@ fn load_events_with_output(
     session: &SessionInfo,
     keep_output: bool,
 ) -> Result<Vec<TranscriptEvent>, ApiError> {
-    match session.source.as_str() {
-        "pi" => load_pi_events(&session.path, keep_output),
-        "claude" => load_claude_events(&session.path, keep_output),
-        "codex" => load_codex_events(&session.path, keep_output),
-        "antigravity" => load_antigravity_events(&session.path, keep_output),
-        "opencode" => sqlite::opencode_events(session, keep_output),
-        "cursor" => sqlite::cursor_events(session, keep_output),
+    load_events_at(&session.source, &session.id, &session.path, keep_output)
+}
+
+/// Read the existing v1 projection from a trusted native history locator.
+pub fn load_events_at(
+    runtime: &str,
+    id: &str,
+    path: &str,
+    keep_output: bool,
+) -> Result<Vec<TranscriptEvent>, ApiError> {
+    match runtime {
+        "pi" => load_pi_events(path, keep_output),
+        "claude" => load_claude_events(path, keep_output),
+        "codex" => load_codex_events(path, keep_output),
+        "antigravity" => load_antigravity_events(path, keep_output),
+        "opencode" => sqlite::opencode_events(path, id, keep_output),
+        "cursor" => sqlite::cursor_events(path, keep_output),
         _ => {
             // Kimi retains its documented plain-text projection.
-            let Some(parser) = parser_by_id(&session.source) else {
+            let Some(parser) = parser_by_id(runtime) else {
                 return Err(ApiError::not_found(format!(
-                    "unregistered runtime: {}",
-                    session.source
+                    "unregistered runtime: {runtime}"
                 )));
             };
-            let messages = parser.load_conversation(session, true)?;
+            let messages = parser.load_history(id, path, true)?;
             let mut sink = Sink::new(keep_output);
             for m in messages {
                 let et = if m.role == "user" {

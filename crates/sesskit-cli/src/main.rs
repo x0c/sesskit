@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::error::ErrorKind;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use sesskit_core::commands::{
     read_history, run_export, run_list, run_search, run_show, ExportQuery, ListQuery, SearchQuery,
     ShowQuery,
@@ -17,7 +17,9 @@ use sesskit_core::skills::{run_skills, SkillsQuery};
 use sesskit_core::stats::{build_stats_ledger, StatsGroupBy, StatsQuery};
 use sesskit_core::stream::{run_stream, stream_error_record, StreamQuery};
 use sesskit_core::timeutil::parse_time_bound;
-use sesskit_core::transcript::{run_share, ShareQuery};
+use sesskit_core::transcript::{
+    load_events_at, run_share, ShareQuery, TranscriptEvent, TRANSCRIPT_SCHEMA_ID,
+};
 use sesskit_core::upgrade::{run_upgrade, UpgradeQuery};
 use sesskit_core::usage::{run_usage, UsageQuery};
 use sesskit_core::verify::{run_verify, VerifyQuery};
@@ -144,6 +146,12 @@ struct SearchArgs {
     json: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum HistoryView {
+    Conversation,
+    Transcript,
+}
+
 #[derive(Debug, Args)]
 struct ReadHistoryArgs {
     /// Runtime identifier, such as pi or opencode
@@ -155,6 +163,12 @@ struct ReadHistoryArgs {
     /// Trusted native history path, as returned by list
     #[arg(long)]
     path: String,
+    /// Output plain messages or ordered transcript v1 events
+    #[arg(long, value_enum, default_value = "conversation")]
+    view: HistoryView,
+    /// Return the first N transcript events
+    #[arg(long)]
+    limit_events: Option<usize>,
     /// Include error-only turns in conversation output
     #[arg(long)]
     include_errors: bool,
@@ -584,6 +598,40 @@ fn cmd_search(args: &SearchArgs) -> Result<(serde_json::Value, bool), ApiError> 
     Ok((run_search(&query)?, compact))
 }
 
+fn cmd_read_history(args: &ReadHistoryArgs) -> Result<(serde_json::Value, bool), ApiError> {
+    let data = match args.view {
+        HistoryView::Conversation => {
+            if args.limit_events.is_some() {
+                return Err(ApiError::usage("--limit-events requires --view transcript"));
+            }
+            let messages = read_history(&args.runtime, &args.id, &args.path, args.include_errors)?
+                .into_iter()
+                .map(ConversationMessage::into_cli_json)
+                .collect::<Vec<_>>();
+            serde_json::json!({"messages": messages})
+        }
+        HistoryView::Transcript => {
+            if args.include_errors {
+                return Err(ApiError::usage(
+                    "--include-errors applies to conversation; transcript preserves error events",
+                ));
+            }
+            let events = load_events_at(&args.runtime, &args.id, &args.path, true)?;
+            let total = events.len();
+            let events = events
+                .into_iter()
+                .take(args.limit_events.unwrap_or(total))
+                .map(TranscriptEvent::into_json)
+                .collect::<Vec<_>>();
+            serde_json::json!({
+                "schema": TRANSCRIPT_SCHEMA_ID, "count": events.len(), "total": total,
+                "truncated": events.len() < total, "events": events,
+            })
+        }
+    };
+    Ok((data, args.compact))
+}
+
 fn cmd_show(args: &ShowArgs) -> Result<(serde_json::Value, bool), ApiError> {
     let compact = args.compact || args.json;
     let query = ShowQuery {
@@ -883,15 +931,7 @@ fn main() -> ExitCode {
         Commands::List(args) => cmd_list(args),
         Commands::Search(args) => cmd_search(args),
         Commands::Show(args) => cmd_show(args),
-        Commands::ReadHistory(args) => {
-            read_history(&args.runtime, &args.id, &args.path, args.include_errors).map(|messages| {
-                let messages: Vec<_> = messages
-                    .into_iter()
-                    .map(ConversationMessage::into_cli_json)
-                    .collect();
-                (serde_json::json!({"messages": messages}), args.compact)
-            })
-        }
+        Commands::ReadHistory(args) => cmd_read_history(args),
         Commands::Version(args) => cmd_version(args),
         Commands::Describe(args) => cmd_describe(args),
         Commands::Stats(args) => cmd_stats(args),

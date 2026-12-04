@@ -80,6 +80,10 @@
         "null"
       ]
     },
+    "first_user": {
+      "type": "string",
+      "description": "Opt-in scanner excerpt of the first evidenced human prompt. Empty when unavailable."
+    },
     "last_user": {
       "type": "string"
     },

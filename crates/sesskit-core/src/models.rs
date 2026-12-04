@@ -167,7 +167,7 @@ impl SessionInfo {
     /// Format into the CLI `schemas/session.v1.json` JSON object, optionally filtered by `fields`.
     pub fn to_cli_payload(&self, fields: Option<&[String]>) -> serde_json::Value {
         let size_kb_rounded = (self.size_kb * 10.0).round() / 10.0;
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "runtime": self.source,
             "id": self.id,
             "short_id": self.short_id,
@@ -187,6 +187,9 @@ impl SessionInfo {
             "last_agent": trim_summary(&self.last_agent_msg, SUMMARY_TRIM_LEN),
             "last_msg_role": self.last_msg_role,
         });
+        if fields.is_some_and(|fields| fields.iter().any(|key| key == "first_user")) {
+            payload["first_user"] = clip_chars(&self.first_user_msg, EXCERPT_LIMIT).into();
+        }
         apply_fields(payload, fields)
     }
 }

@@ -270,12 +270,23 @@ pub fn describe_command(name: &str) -> Result<serde_json::Value, ApiError> {
     let Some(cmd) = COMMANDS.iter().find(|c| c.name == name) else {
         return Err(ApiError::not_found(format!("unknown command: {name}")));
     };
+    let args = if name == "read-history" {
+        serde_json::json!([
+            {"name": "--runtime", "required": true},
+            {"name": "--id", "required": true},
+            {"name": "--path", "required": true},
+            {"name": "--view", "choices": ["conversation", "transcript"]},
+            {"name": "--limit-events", "requires_view": "transcript"},
+        ])
+    } else {
+        serde_json::json!([])
+    };
     Ok(serde_json::json!({
         "tool_version": TOOL_VERSION,
         "name": cmd.name,
         "help": cmd.help,
         "risk": cmd.risk,
-        "args": [],
+        "args": args,
         "returns": serde_json::Value::Null,
     }))
 }
