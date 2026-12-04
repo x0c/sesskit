@@ -440,110 +440,145 @@ impl RuntimeParser for ClaudeParser {
         history_path: &str,
         include_errors: bool,
     ) -> Result<Vec<ConversationMessage>, ApiError> {
-        let bytes = std::fs::read(history_path).map_err(|e| {
-            ApiError::not_found(format!(
-                "cannot read Claude session history {}: {e}",
-                history_path
-            ))
-        })?;
-        let mut messages: Vec<ConversationMessage> = Vec::new();
-        let mut pending_error: Option<(String, Option<f64>)> = None;
+        read_messages(history_path, include_errors, |message, _| message)
+    }
+}
 
-        let flush_error = |msgs: &mut Vec<ConversationMessage>,
-                           pending: &mut Option<(String, Option<f64>)>| {
-            if let Some((text, ts)) = pending.take() {
-                if msgs
-                    .last()
-                    .is_none_or(|m| m.role != "assistant" || m.text != text)
-                {
-                    msgs.push(ConversationMessage {
+fn native_message_id(entry: &Value) -> Option<String> {
+    entry["message"]["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+pub(crate) fn read_messages<T>(
+    path: &str,
+    include_errors: bool,
+    mut project: impl FnMut(ConversationMessage, crate::activity::Record<'_>) -> T,
+) -> Result<Vec<T>, ApiError> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        ApiError::not_found(format!("cannot read Claude session history {path}: {e}"))
+    })?;
+    let mut messages: Vec<(ConversationMessage, Option<String>)> = Vec::new();
+    let mut pending_error: Option<(String, Option<f64>)> = None;
+
+    let flush_error = |msgs: &mut Vec<(ConversationMessage, Option<String>)>,
+                       pending: &mut Option<(String, Option<f64>)>| {
+        if let Some((text, ts)) = pending.take() {
+            if msgs
+                .last()
+                .is_none_or(|(m, _)| m.role != "assistant" || m.text != text)
+            {
+                msgs.push((
+                    ConversationMessage {
                         role: "assistant",
                         text,
                         timestamp: ts,
-                    });
-                }
+                    },
+                    None,
+                ));
             }
-        };
+        }
+    };
 
-        for line in jsonl::lines(&bytes, 0) {
-            let Some(entry) = jsonl::parse(line) else {
-                continue;
-            };
-            if !entry.is_object() {
+    for line in jsonl::lines(&bytes, 0) {
+        let Some(entry) = jsonl::parse(line) else {
+            continue;
+        };
+        if !entry.is_object() {
+            continue;
+        }
+        if entry.get("isMeta").and_then(Value::as_bool) == Some(true)
+            || entry.get("isSidechain").and_then(Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        let ts = parse_json_timestamp(entry.get("timestamp"));
+        if let Some(err_txt) = system_error_text(&entry) {
+            pending_error = Some((err_txt, ts));
+            continue;
+        }
+        if let Some(text) = queued_command_text(&entry) {
+            if include_errors {
+                flush_error(&mut messages, &mut pending_error);
+            } else {
+                pending_error = None;
+            }
+            messages.push((
+                ConversationMessage {
+                    role: "user",
+                    text: text.to_owned(),
+                    timestamp: ts,
+                },
+                native_message_id(&entry),
+            ));
+            continue;
+        }
+        let entry_type = entry.get("type").and_then(Value::as_str).unwrap_or("");
+        if entry_type == "user" {
+            let origin_kind = entry
+                .get("origin")
+                .and_then(Value::as_object)
+                .and_then(|o| o.get("kind"))
+                .and_then(Value::as_str);
+            if matches!(origin_kind, Some(k) if k != "human") {
                 continue;
             }
-            if entry.get("isMeta").and_then(Value::as_bool) == Some(true)
-                || entry.get("isSidechain").and_then(Value::as_bool) == Some(true)
-            {
-                continue;
-            }
-            let ts = parse_json_timestamp(entry.get("timestamp"));
-            if let Some(err_txt) = system_error_text(&entry) {
-                pending_error = Some((err_txt, ts));
-                continue;
-            }
-            if let Some(text) = queued_command_text(&entry) {
+            let text = extract_text(entry.get("message").and_then(|m| m.get("content")));
+            if !text.is_empty() && !is_interrupted_marker(&text) {
                 if include_errors {
                     flush_error(&mut messages, &mut pending_error);
                 } else {
                     pending_error = None;
                 }
-                messages.push(ConversationMessage {
-                    role: "user",
-                    text: text.to_owned(),
-                    timestamp: ts,
-                });
-                continue;
-            }
-            let entry_type = entry.get("type").and_then(Value::as_str).unwrap_or("");
-            if entry_type == "user" {
-                let origin_kind = entry
-                    .get("origin")
-                    .and_then(Value::as_object)
-                    .and_then(|o| o.get("kind"))
-                    .and_then(Value::as_str);
-                if matches!(origin_kind, Some(k) if k != "human") {
-                    continue;
-                }
-                let text = extract_text(entry.get("message").and_then(|m| m.get("content")));
-                if !text.is_empty() && !is_interrupted_marker(&text) {
-                    if include_errors {
-                        flush_error(&mut messages, &mut pending_error);
-                    } else {
-                        pending_error = None;
-                    }
-                    messages.push(ConversationMessage {
+                messages.push((
+                    ConversationMessage {
                         role: "user",
                         text,
                         timestamp: ts,
-                    });
-                }
-            } else if entry_type == "assistant" {
-                let is_api_err =
-                    entry.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true);
-                let text = extract_text(entry.get("message").and_then(|m| m.get("content")));
-                if text.is_empty() {
-                    continue;
-                }
-                if is_api_err && !include_errors {
-                    continue;
-                }
-                pending_error = None;
-                if messages
-                    .last()
-                    .is_none_or(|m| m.role != "assistant" || m.text != text)
-                {
-                    messages.push(ConversationMessage {
+                    },
+                    native_message_id(&entry),
+                ));
+            }
+        } else if entry_type == "assistant" {
+            let is_api_err = entry.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true);
+            let text = extract_text(entry.get("message").and_then(|m| m.get("content")));
+            if text.is_empty() {
+                continue;
+            }
+            if is_api_err && !include_errors {
+                continue;
+            }
+            pending_error = None;
+            if messages
+                .last()
+                .is_none_or(|(m, _)| m.role != "assistant" || m.text != text)
+            {
+                messages.push((
+                    ConversationMessage {
                         role: "assistant",
                         text,
                         timestamp: ts,
-                    });
-                }
+                    },
+                    native_message_id(&entry),
+                ));
             }
         }
-        if include_errors {
-            flush_error(&mut messages, &mut pending_error);
-        }
-        Ok(messages)
     }
+    if include_errors {
+        flush_error(&mut messages, &mut pending_error);
+    }
+    Ok(messages
+        .into_iter()
+        .map(|(message, id)| {
+            project(
+                message,
+                crate::activity::Record {
+                    family: "claude_message",
+                    message_id: id.as_deref(),
+                    part_id: None,
+                },
+            )
+        })
+        .collect())
 }

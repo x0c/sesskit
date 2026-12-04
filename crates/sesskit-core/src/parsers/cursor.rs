@@ -311,25 +311,56 @@ impl RuntimeParser for CursorParser {
         history_path: &str,
         _include_errors: bool,
     ) -> Result<Vec<ConversationMessage>, ApiError> {
-        let (dir, store) = history_paths(Path::new(history_path));
-        let loaded = load_store(&store);
-        if loaded.as_ref().is_ok_and(|messages| !messages.is_empty()) {
-            return loaded.map_err(ApiError::not_found);
-        }
-        let prompts = prompt_history(&dir);
-        if !prompts.is_empty() {
-            return Ok(prompts
-                .into_iter()
-                .rev()
-                .map(|text| ConversationMessage {
-                    role: "user",
-                    text,
-                    timestamp: None,
-                })
-                .collect());
-        }
-        loaded.map_err(ApiError::not_found)
+        read_messages(history_path, |message, _| message)
     }
+}
+
+pub(crate) fn read_messages<T>(
+    path: &str,
+    mut project: impl FnMut(ConversationMessage, crate::activity::Record<'_>) -> T,
+) -> Result<Vec<T>, ApiError> {
+    use crate::activity::Record;
+
+    let (dir, store) = history_paths(Path::new(path));
+    let loaded = load_store(&store);
+    if loaded.as_ref().is_ok_and(|messages| !messages.is_empty()) {
+        return Ok(loaded
+            .map_err(ApiError::not_found)?
+            .into_iter()
+            .map(|message| {
+                project(
+                    message,
+                    Record {
+                        family: "cursor_blob",
+                        message_id: None,
+                        part_id: None,
+                    },
+                )
+            })
+            .collect());
+    }
+    let prompts = prompt_history(&dir);
+    if !prompts.is_empty() {
+        return Ok(prompts
+            .into_iter()
+            .rev()
+            .map(|text| {
+                project(
+                    ConversationMessage {
+                        role: "user",
+                        text,
+                        timestamp: None,
+                    },
+                    Record {
+                        family: "cursor_prompt_history",
+                        message_id: None,
+                        part_id: None,
+                    },
+                )
+            })
+            .collect());
+    }
+    loaded.map(|_| Vec::new()).map_err(ApiError::not_found)
 }
 
 #[cfg(test)]

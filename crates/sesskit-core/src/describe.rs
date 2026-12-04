@@ -146,6 +146,7 @@ pub const RUNTIMES: &[RuntimeDescriptor] = &[
         id: "claude",
         display_name: "Claude Code",
         capabilities: RuntimeCapabilities {
+            message_evidence: true,
             session_relations: true,
             native_tool_result_status: true,
             usage_data: true,
@@ -190,6 +191,7 @@ pub const RUNTIMES: &[RuntimeDescriptor] = &[
         id: "cursor",
         display_name: "Cursor Agent",
         capabilities: RuntimeCapabilities {
+            message_evidence: true,
             session_relations: true,
             ..HISTORY_CAPABILITIES
         },

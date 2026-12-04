@@ -85,7 +85,9 @@ fn version_and_describe_contracts() {
     assert_eq!(by_id("pi")["message_evidence"], true);
     assert_eq!(by_id("opencode")["message_evidence"], true);
     assert_eq!(by_id("codex")["message_evidence"], true);
-    assert_eq!(by_id("cursor")["message_evidence"], false);
+    assert_eq!(by_id("cursor")["message_evidence"], true);
+    assert_eq!(by_id("claude")["message_evidence"], true);
+    assert_eq!(by_id("kimi")["message_evidence"], false);
 
     let dunknown = run_cli(&["describe", "does-not-exist"]);
     assert_eq!(dunknown.status.code(), Some(3));
@@ -280,6 +282,61 @@ fn codex_message_evidence_keeps_only_native_message_ids() {
     assert_eq!(messages[1]["text"], "Reply");
     assert!(messages[1]["native_message_id"].is_null());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn message_evidence_does_not_invent_origin_or_native_ids() {
+    let home = make_temp_home("message-provenance");
+    let claude = home.join("claude.jsonl");
+    write_jsonl(
+        &claude,
+        &[
+            json!({"type":"attachment","attachment":{"type":"queued_command","prompt":"Injected text"}}),
+            json!({"type":"attachment","attachment":{"type":"queued_command","humanTurn":true,"prompt":"Steering"}}),
+            json!({"type":"user","message":{"id":"user-id","content":"Question"}}),
+            json!({"type":"assistant","message":{"id":"msg-native","content":"Reply"}}),
+        ],
+    );
+    let cursor = home.join("cursor");
+    fs::create_dir(&cursor).unwrap();
+    fs::write(
+        cursor.join("prompt_history.json"),
+        r#"["Newest", "Oldest"]"#,
+    )
+    .unwrap();
+    let read = |runtime: &str, path: &Path| {
+        let output = run_cli(&[
+            "read-history",
+            "--runtime",
+            runtime,
+            "--id",
+            "id",
+            "--path",
+            path.to_str().unwrap(),
+            "--view",
+            "message-evidence",
+        ]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let payload = read("claude", &claude);
+    let messages = payload["data"]["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0]["text"], "Steering");
+    assert_eq!(messages[0]["origin"], "human");
+    assert_eq!(messages[1]["native_message_id"], "user-id");
+    assert_eq!(messages[2]["native_message_id"], "msg-native");
+    let payload = read("cursor", &cursor);
+    let messages = payload["data"]["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["source_family"], "cursor_prompt_history");
+    assert_eq!(messages[0]["text"], "Oldest");
+    assert!(messages[0]["native_message_id"].is_null());
+    let _ = fs::remove_dir_all(&home);
 }
 
 #[test]
@@ -713,7 +770,7 @@ fn full_14_command_isolated_lifecycle() {
     let unsupported = run_cli(&[
         "read-history",
         "--runtime",
-        "cursor",
+        "kimi",
         "--id",
         "any",
         "--path",

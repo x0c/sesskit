@@ -116,7 +116,8 @@ native input bytes read. A finite prefix makes search and export intake
 smaller without assigning new event identities or claiming a live feed.
 `--view message-evidence` selects the same visible messages with native
 provenance ([schema](../schemas/message-evidence.v1.json)). Check the runtime's
-`message_evidence` flag; Pi, OpenCode, and Codex support this projection. Multiple
+`message_evidence` flag; Pi, OpenCode, Codex, Claude and Cursor support this
+projection. Multiple
 visible parts may share a native message ID; OpenCode v1 also exposes the
 native part ID. IDs are scoped to the exact history and source family, and
 missing IDs stay null. Snapshot sequence numbers are not stable IDs or

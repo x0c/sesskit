@@ -102,19 +102,23 @@ pub fn read_message_evidence(
     path: &str,
     include_errors: bool,
 ) -> Result<Vec<MessageEvidence>, crate::ApiError> {
-    use crate::parsers::{codex, opencode::history, pi};
+    use crate::parsers::{claude, codex, cursor, opencode::history, pi};
 
     if id.trim().is_empty() {
         return Err(crate::ApiError::usage(
             "message evidence requires a full native session ID",
         ));
     }
-    if runtime == "codex" {
-        let mut seq = 0;
-        return codex::read_messages(path, include_errors, |message, source| {
-            seq += 1;
-            MessageEvidence::from_message(seq, message, source)
-        });
+    let mut seq = 0;
+    let project = |message, source: Record<'_>| {
+        seq += 1;
+        MessageEvidence::from_message(seq, message, source)
+    };
+    match runtime {
+        "claude" => return claude::read_messages(path, include_errors, project),
+        "codex" => return codex::read_messages(path, include_errors, project),
+        "cursor" => return cursor::read_messages(path, project),
+        _ => {}
     }
     let mut messages = Vec::new();
     let visit = |event: Event<'_>| {
