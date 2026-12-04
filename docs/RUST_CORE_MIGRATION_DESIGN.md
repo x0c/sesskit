@@ -383,6 +383,11 @@ passing format, lint, and Rust smoke tests is not a substitute for that check.
 
 ### Consumer cutover gates
 
+The [Rust implementation boundary](ABSTRACTION_REDESIGN.md#rust-implementation-boundary)
+owns the shared reader design, its first Pi slice and the SQLite/append-source
+acceptance sequence. These gates govern dependency handoff, not the shape of
+the core API.
+
 The owner approved full downstream cutover followed by retirement of the
 Python implementation. Ship the native CLI preview without changing the
 Python default release while consumers still need its interfaces. Archive the

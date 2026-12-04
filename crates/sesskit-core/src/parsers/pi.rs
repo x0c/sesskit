@@ -7,6 +7,7 @@ use rayon::prelude::*;
 use serde_json::Value;
 use sesskit_stats::jsonl;
 
+use crate::activity::{Event, Kind};
 use crate::envelope::ApiError;
 use crate::models::{
     clip_chars, display_cwd, effective_session_time, ConversationMessage, SessionInfo,
@@ -27,7 +28,7 @@ pub(crate) fn sessions_root(home: &Path) -> PathBuf {
     })
 }
 
-pub(crate) fn extract_content_text(content: Option<&Value>) -> String {
+fn extract_content_text(content: Option<&Value>) -> String {
     let Some(val) = content else {
         return String::new();
     };
@@ -161,6 +162,130 @@ pub(crate) fn active_messages<'a>(entries: &'a [Value]) -> Vec<&'a Value> {
     }
     branch.reverse();
     branch
+}
+
+/// Field retention affects decoding cost, not event interpretation.
+pub(crate) enum HistoryDetail {
+    Conversation,
+    Transcript { keep_output: bool },
+}
+
+pub(crate) fn visit_history(
+    path: &str,
+    detail: HistoryDetail,
+    mut visit: impl FnMut(Event<'_>),
+) -> Result<(), ApiError> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| ApiError::not_found(format!("cannot read Pi history {path}: {e}")))?;
+    let entries = match detail {
+        HistoryDetail::Conversation => parse_entries(&bytes),
+        HistoryDetail::Transcript { keep_output } => jsonl::lines(&bytes, 0)
+            .filter_map(|line| {
+                if !keep_output
+                    && line.len() >= 4096
+                    && matches!(jsonl::top_level(line, [b"message"])[0], Some(jsonl::Raw::Obj(m))
+                        if jsonl::top_level(m, [b"role"])[0].and_then(jsonl::Raw::str) == Some("toolResult"))
+                {
+                    sesskit_stats::projection::listing_value(line, "pi_tool_result")
+                } else {
+                    jsonl::parse(line)
+                }
+            })
+            .collect(),
+    };
+    for entry in active_messages(&entries) {
+        if let Some(msg) = entry.get("message") {
+            let timestamp = parse_json_timestamp(entry.get("timestamp"))
+                .or_else(|| parse_json_timestamp(msg.get("timestamp")));
+            visit_message(msg, |kind| visit(Event { timestamp, kind }));
+        }
+    }
+    Ok(())
+}
+
+fn visit_message<'a>(message: &'a Value, mut visit: impl FnMut(Kind<'a>)) {
+    let content = message.get("content");
+    match message["role"].as_str() {
+        Some("user") => {
+            let source = extract_content_text(content);
+            if !source.is_empty() {
+                let normalized = source
+                    .starts_with("<skill name=")
+                    .then(|| unwrap_user_text(&source));
+                visit(Kind::UserText { source, normalized });
+            }
+        }
+        Some("assistant") => visit_assistant(message, content, visit),
+        Some("toolResult") => visit(Kind::ToolResult {
+            call_id: message
+                .get("toolCallId")
+                .or_else(|| message.get("call_id"))
+                .and_then(Value::as_str),
+            failed: message.get("isError").and_then(Value::as_bool),
+            output: content,
+        }),
+        _ => {}
+    }
+}
+
+fn nonblank(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn visit_assistant<'a>(
+    message: &'a Value,
+    content: Option<&'a Value>,
+    mut visit: impl FnMut(Kind<'a>),
+) {
+    let mut has_text = false;
+    let mut has_legacy_reply = false;
+    if let Some(text) = nonblank(content) {
+        visit(Kind::AssistantText(text));
+        has_text = true;
+    }
+    if let Some(parts) = content.and_then(Value::as_array) {
+        for part in parts {
+            match part["type"].as_str() {
+                Some("text") => {
+                    if let Some(text) = nonblank(part.get("text")) {
+                        visit(Kind::AssistantText(text));
+                        has_text = true;
+                    }
+                }
+                Some("thinking") => {
+                    if let Some(text) = nonblank(part.get("thinking").or_else(|| part.get("text")))
+                    {
+                        visit(Kind::Thinking(text));
+                    }
+                }
+                Some("toolCall" | "tool_use") => {
+                    visit(Kind::ToolCall {
+                        id: part["id"].as_str(),
+                        name: part["name"].as_str().unwrap_or("tool"),
+                        input: part.get("arguments").or_else(|| part.get("input")),
+                    });
+                    has_legacy_reply = true;
+                }
+                _ => {
+                    if let Some(text) = nonblank(Some(part)) {
+                        visit(Kind::LegacyAssistantText(text));
+                        has_legacy_reply = true;
+                    }
+                }
+            }
+        }
+    }
+    if !has_text {
+        if let Some(text) = nonblank(message.get("errorMessage")) {
+            visit(Kind::ErrorOnly {
+                text,
+                legacy_transcript: !has_legacy_reply,
+            });
+        }
+    }
 }
 
 fn parse_session_file(
@@ -405,52 +530,13 @@ impl RuntimeParser for PiParser {
         history_path: &str,
         include_errors: bool,
     ) -> Result<Vec<ConversationMessage>, ApiError> {
-        let bytes = std::fs::read(history_path).map_err(|e| {
-            ApiError::not_found(format!(
-                "cannot read Pi session history {}: {e}",
-                history_path
-            ))
+        let mut messages = Vec::new();
+        visit_history(history_path, HistoryDetail::Conversation, |event| {
+            if let Some(message) = event.into_conversation(include_errors) {
+                messages.push(message);
+            }
         })?;
-        let entries = parse_entries(&bytes);
-        let branch = active_messages(&entries);
-        let mut result = Vec::new();
-
-        for item in branch {
-            let Some(msg) = item.get("message") else {
-                continue;
-            };
-            let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
-            let mut text = if role == "user" {
-                user_message_text(msg.get("content"))
-            } else if role == "assistant" {
-                extract_content_text(msg.get("content"))
-            } else {
-                continue;
-            };
-
-            if role == "assistant" && text.is_empty() && include_errors {
-                if let Some(err_txt) = msg
-                    .get("errorMessage")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    text = err_txt.to_string();
-                }
-            }
-            if text.is_empty() {
-                continue;
-            }
-            let ts = parse_json_timestamp(item.get("timestamp"))
-                .or_else(|| parse_json_timestamp(msg.get("timestamp")));
-            let role_static = if role == "user" { "user" } else { "assistant" };
-            result.push(ConversationMessage {
-                role: role_static,
-                text,
-                timestamp: ts,
-            });
-        }
-        Ok(result)
+        Ok(messages)
     }
 }
 

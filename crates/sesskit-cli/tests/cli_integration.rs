@@ -171,7 +171,9 @@ fn full_14_command_isolated_lifecycle() {
                     "usage":{"input":1000,"output":500,"totalTokens":1500},
                     "content":[
                         {"type":"thinking","thinking":"checking skill docs"},
-                        {"type":"toolCall","id":"call_1","name":"read_file","arguments":{"path":"/skills/auto-helper/SKILL.md"}}
+                        {"type":"text","text":"Before tool"},
+                        {"type":"toolCall","id":"call_1","name":"read_file","arguments":{"path":"/skills/auto-helper/SKILL.md"}},
+                        {"type":"text","text":"After tool"}
                     ]
                 }
             }),
@@ -379,7 +381,39 @@ fn full_14_command_isolated_lifecycle() {
     assert_eq!(sh.status.code(), Some(0));
     let sh_json: Value = serde_json::from_slice(&sh.stdout).unwrap();
     assert_eq!(sh_json["data"]["schema"], "sesskit.transcript/v1");
-    assert_eq!(sh_json["data"]["event_count"], 5);
+    assert_eq!(sh_json["data"]["event_count"], 7);
+    let events = sh_json["data"]["events"].as_array().unwrap();
+    assert_eq!(events[2]["text"], "Before tool");
+    assert_eq!(events[3]["type"], "tool_call");
+    assert_eq!(events[3]["id"], "call_1");
+    assert_eq!(events[4]["text"], "After tool");
+    assert_eq!(events[5]["call_id"], "call_1");
+    let plain = run_cli(&[
+        "read-history",
+        "--runtime",
+        "pi",
+        "--id",
+        "pi-rich-77777777",
+        "--path",
+        pi_file.to_str().unwrap(),
+    ]);
+    assert_eq!(plain.status.code(), Some(0));
+    let plain_json: Value = serde_json::from_slice(&plain.stdout).unwrap();
+    let texts: Vec<_> = plain_json["data"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "Please update docs",
+            "Before tool",
+            "After tool",
+            "deep-needle-token reply"
+        ]
+    );
 
     // 7. skills
     let sk = run_cli(&[
@@ -490,8 +524,8 @@ fn full_14_command_isolated_lifecycle() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(st_lines.len(), 8); // state + 5 upserts + checkpoint + end
-    let cursor = st_lines[6]["cursor"].as_str().unwrap().to_string();
+    assert_eq!(st_lines.len(), 10); // state + 7 upserts + checkpoint + end
+    let cursor = st_lines[8]["cursor"].as_str().unwrap().to_string();
     let st2 = run_cli(&[
         "stream",
         "pi:pi-rich-77777777",

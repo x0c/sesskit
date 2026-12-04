@@ -7,6 +7,7 @@ use serde::Serialize;
 use serde_json::Value;
 use sesskit_stats::jsonl;
 
+use crate::activity::{Event, Kind};
 use crate::commands::resolve_ref;
 use crate::describe::RUNTIMES;
 use crate::envelope::{ok, ApiError, EXIT_USAGE};
@@ -116,6 +117,40 @@ impl Sink {
             value.cloned()
         } else {
             None
+        }
+    }
+
+    /// Project typed events to the unchanged v1 wire representation.
+    fn push_activity(&mut self, event: Event<'_>) {
+        let ts = event.timestamp;
+        match event.kind {
+            Kind::UserText { source, .. } => self.push_text("user_message", ts, source),
+            Kind::AssistantText(text)
+            | Kind::LegacyAssistantText(text)
+            | Kind::ErrorOnly {
+                text,
+                legacy_transcript: true,
+            } => {
+                self.push_text("assistant_message", ts, text.to_owned());
+            }
+            Kind::ErrorOnly {
+                legacy_transcript: false,
+                ..
+            } => {}
+            Kind::Thinking(text) => self.push_text("thinking", ts, text.to_owned()),
+            Kind::ToolCall { id, name, input } => {
+                self.push_tool_call(ts, id.map(str::to_owned), name.to_owned(), input.cloned())
+            }
+            Kind::ToolResult {
+                call_id,
+                failed,
+                output,
+            } => self.push_tool_result(
+                ts,
+                call_id.map(str::to_owned),
+                Some(if failed == Some(true) { "error" } else { "ok" }.into()),
+                self.output(output),
+            ),
         }
     }
 
@@ -250,109 +285,12 @@ pub fn count_events(events: &[TranscriptEvent]) -> BTreeMap<&'static str, usize>
 }
 
 fn load_pi_events(path: &str, keep_output: bool) -> Result<Vec<TranscriptEvent>, ApiError> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| ApiError::not_found(format!("cannot read Pi history {path}: {e}")))?;
+    use crate::parsers::pi::{visit_history, HistoryDetail};
+
     let mut sink = Sink::new(keep_output);
-    let entries: Vec<_> = jsonl::lines(&bytes, 0)
-        .filter_map(|line| {
-            if !keep_output
-                && line.len() >= 4096
-                && matches!(jsonl::top_level(line,[b"message"])[0],Some(jsonl::Raw::Obj(m))
-                if jsonl::top_level(m,[b"role"])[0].and_then(jsonl::Raw::str) == Some("toolResult"))
-            {
-                sesskit_stats::projection::listing_value(line, "pi_tool_result")
-            } else {
-                jsonl::parse(line)
-            }
-        })
-        .collect();
-    for entry in crate::parsers::pi::active_messages(&entries) {
-        let Some(msg) = entry.get("message").and_then(Value::as_object) else {
-            continue;
-        };
-        let ts = parse_json_timestamp(entry.get("timestamp"))
-            .or_else(|| parse_json_timestamp(msg.get("timestamp")));
-        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
-        match role {
-            "user" => sink.push_text(
-                "user_message",
-                ts,
-                crate::parsers::pi::extract_content_text(msg.get("content")),
-            ),
-            "assistant" => {
-                let mut had_text = false;
-                if let Some(text) = msg
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    sink.push_text("assistant_message", ts, text.to_owned());
-                    had_text = true;
-                }
-                if let Some(arr) = msg.get("content").and_then(Value::as_array) {
-                    for b in arr {
-                        if let Some(text) = b.as_str().filter(|s| !s.trim().is_empty()) {
-                            sink.push_text("assistant_message", ts, text.to_owned());
-                            had_text = true;
-                            continue;
-                        }
-                        let btype = b.get("type").and_then(Value::as_str).unwrap_or("");
-                        match btype {
-                            "thinking" => {
-                                if let Some(t) = b
-                                    .get("thinking")
-                                    .or_else(|| b.get("text"))
-                                    .and_then(Value::as_str)
-                                {
-                                    sink.push_text("thinking", ts, t.to_string());
-                                }
-                            }
-                            "text" => {
-                                if let Some(t) = b.get("text").and_then(Value::as_str) {
-                                    sink.push_text("assistant_message", ts, t.to_string());
-                                    had_text |= !t.trim().is_empty();
-                                }
-                            }
-                            "toolCall" | "tool_use" => {
-                                let name = b
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("tool")
-                                    .to_string();
-                                let id = b.get("id").and_then(Value::as_str).map(str::to_string);
-                                let input = b.get("arguments").or_else(|| b.get("input")).cloned();
-                                sink.push_tool_call(ts, id, name, input);
-                                had_text = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if !had_text {
-                    if let Some(err_txt) = msg
-                        .get("errorMessage")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        sink.push_text("assistant_message", ts, err_txt.to_string());
-                    }
-                }
-            }
-            "toolResult" => {
-                let call_id = msg
-                    .get("toolCallId")
-                    .or_else(|| msg.get("call_id"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let is_err = msg.get("isError").and_then(Value::as_bool) == Some(true);
-                let status = Some(if is_err { "error" } else { "ok" }.to_string());
-                let output = sink.output(msg.get("content"));
-                sink.push_tool_result(ts, call_id, status, output);
-            }
-            _ => {}
-        }
-    }
+    visit_history(path, HistoryDetail::Transcript { keep_output }, |event| {
+        sink.push_activity(event);
+    })?;
     Ok(sink.events)
 }
 

@@ -49,6 +49,79 @@ Its snapshot API/export is implemented; incremental accounting remains a separat
 unimplemented stage. Consult that document's current status rather than treating
 all design proposals as delivered.
 
+### Rust implementation boundary
+
+SessKit is a reusable, read-only interpreter of native agent evidence. The
+Rust cutover should remove duplicated interpretation wherever the same native
+record currently means different things in chat, transcript, and analysis.
+A host integration is an acceptance path, not a reason to add a host-specific
+API or to port every historical wrapper. Keep native history authoritative;
+no new persisted event store, daemon, or runtime dependency is required.
+
+| Layer | Responsibility |
+|---|---|
+| Native source | Discover and open trusted locators, read only committed native data, report ordering/version evidence and read errors. An explicit locator never re-runs discovery. |
+| Runtime interpretation | Select the active branch, normalize typed text, tools, origin, relations, terminal evidence and usage where observed. Grouping, attribution and visibility rules live here or in the shared projection, never in a host. |
+| Views | Plain conversation, versioned transcript, status, follow, and analysis select from the same semantics. The Rust API and CLI call the same core. Preserve legacy envelopes and cursor behavior; version unavoidable wire changes. |
+
+One interpretation does not require one eagerly materialized event vector.
+Share record selection and mapping, feed a typed event visitor, and retain
+only the fields a view needs. Keep the bounded listing and stats paths until
+shared decode rules replace them with equivalent semantics and measured cost;
+plain conversation must not materialize the full tool transcript. Session
+provenance and usage can be useful without a live host or a text transcript.
+
+Snapshot and follow share interpretation, with source-specific continuation.
+A Pi JSONL append may change the active branch (see the [native session format](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/session.md));
+file offset alone proves no continuity. Group one SQLite snapshot in a short
+read transaction and release it before polling or serving later pages (see
+[SQLite snapshot isolation](https://www.sqlite.org/isolation.html) and
+[WAL checkpoint limits](https://www.sqlite.org/wal.html#concurrency)). Resume
+requires validated source and revision evidence; append only when the prefix
+or native change window proves it, otherwise reset and rebuild. Keep page
+revision, source continuation and wire delivery cursor distinct. Live feeds
+are optional sources of evidence; a feed gap does not imply completion.
+
+Use the archived `v0.3.19` activity-to-conversation projection as the semantic
+reference (typed spans, visibility, record order). Retain the existing Rust
+transcript encoding, lightweight source projections and stream envelope as
+implementation references. Do not copy Python package boundaries, infer tool
+success from missing fields, or add a general plugin ABI. Pick the next
+runtime against conformance cases, consumer demand and measured hot paths.
+
+First vertical slice: Pi's plain reader coalesced multiple native assistant
+text parts while the typed reference kept the individual items. Drive plain
+reads and existing transcript serialization from one Pi activity decoder.
+Keep legacy transcript fields, order and skill-source text intact and keep
+listing/usage behavior unchanged. Test that the same native history gives
+matching visible fragments, embeds tool events in order, retains error-only
+turns on the explicit path, and produces compatible transcript and stream
+records. Typed outcomes, native feeds, and paging gain public contracts only
+as separate tested slices. Cutover requires independent use cases: provenance
+for search/export, terminal and resume evidence for observation, and
+record-attributed usage for analysis. Compare with the archived public API on
+frozen histories and installed paths, and time the same workloads.
+
+**First slice delivered.** `parsers::pi::visit_history` feeds typed events to
+plain conversation and transcript v1; stream keeps its existing serialization
+and cursor. On 11 frozen real Pi histories, ordered plain-text matches against
+`v0.3.19` improved from 10 to 11; all prior Rust transcript event payloads and
+resumed stream records were identical. List, stats, and usage outputs matched
+on the same frozen inputs. Five alternating runs on macOS ARM64 measured
+median `read-history` 31.8 → 31.5 ms, `share` 91.6 → 93.2 ms, and `verify`
+177.0 → 181.5 ms. This is a correctness and maintenance change; the sample
+shows no throughput gain. The broader Rust verifier passed 51 real histories
+across six runtimes, which checks internal projections, not full parity with
+all archived capabilities.
+
+Next, use OpenCode v1/v2 as the SQLite counterexample: require one read
+revision across related message and part rows, native provenance, and explicit
+handling of updated rows before investing in a public activity schema. Then
+require replay and terminal-evidence tests on an append-first runtime such as
+Codex before replacing external incremental APIs. Migrate independent search,
+observation and analysis paths when their contracts pass. This avoids a bulk
+port of dormant APIs or a new service whose cost only appears at deployment.
+
 ### Cross-runtime structure
 
 - **Runtime adapter (P1).** Each runtime implements one adapter: `id`, `display_name`, `capabilities`, `scan(options)`, `open(session)` returning a reader, and snapshot load. `Capabilities` is a frozen, typed declaration, for example: incremental reading, structured questions, permission records, native tool-result status, native turn boundaries, subagent linkage, usage data. Consumers branch on capabilities, never on runtime names. The registry holds adapters; public entry points dispatch through it only.
