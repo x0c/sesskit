@@ -500,6 +500,7 @@ name = "sesskit-core"
 version = "0.3.19"
 dependencies = [
  "rayon",
+ "rusqlite",
  "serde",
  "serde_json",
  "sesskit-stats",

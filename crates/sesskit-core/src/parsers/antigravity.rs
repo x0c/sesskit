@@ -1,0 +1,354 @@
+//! Antigravity (`agy` / Antigravity IDE) parser over `brain/<cid>/.system_generated/logs/transcript*.jsonl`.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rayon::prelude::*;
+use rusqlite::{Connection, OpenFlags};
+use serde_json::Value;
+use sesskit_stats::jsonl;
+
+use crate::envelope::ApiError;
+use crate::models::{
+    clip_chars, display_cwd, effective_session_time, ConversationMessage, SessionInfo,
+    EXCERPT_LIMIT, STATUS_ABORTED, STATUS_DONE, STATUS_NONE, STATUS_PENDING,
+};
+use crate::parsers::{
+    cwd_exists, file_mtime_and_size, parse_json_timestamp, RuntimeParser, ScanOptions,
+};
+use crate::timeutil::format_message_time;
+
+pub struct AntigravityParser;
+
+fn conv_id_and_root(path: &Path) -> Option<(String, Option<PathBuf>)> {
+    if let Some(logs_dir) = path.parent().filter(|p| p.file_name().is_some_and(|n| n == "logs")) {
+        if let Some(sys_dir) = logs_dir
+            .parent()
+            .filter(|p| p.file_name().is_some_and(|n| n == ".system_generated"))
+        {
+            if let Some(conv_dir) = sys_dir.parent() {
+                if let Some(cid) = conv_dir.file_name().and_then(|n| n.to_str()) {
+                    if let Some(brain_dir) = conv_dir
+                        .parent()
+                        .filter(|p| p.file_name().is_some_and(|n| n == "brain"))
+                    {
+                        if let Some(root) = brain_dir.parent() {
+                            return Some((cid.to_string(), Some(root.to_path_buf())));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let cid = path.file_stem()?.to_str()?.to_string();
+    Some((cid, None))
+}
+
+fn read_summary_title(root: &Path, cid: &str) -> Option<String> {
+    let db = root.join("conversation_summaries.db");
+    if !db.is_file() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(
+        &db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(250));
+    conn.query_row(
+        "SELECT title FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
+        [cid],
+        |r| r.get::<_, Option<String>>(0),
+    )
+    .ok()
+    .flatten()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+}
+
+fn unwrap_user_request(content: &str) -> String {
+    if let Some(start) = content.find("<USER_REQUEST>") {
+        let rest = &content[start + "<USER_REQUEST>".len()..];
+        let inner = if let Some(end) = rest.find("</USER_REQUEST>") {
+            &rest[..end]
+        } else {
+            rest
+        };
+        return inner.trim().to_string();
+    }
+    content.trim().to_string()
+}
+
+fn is_human_user_row(entry: &Value) -> bool {
+    let kind = entry.get("type").and_then(Value::as_str).unwrap_or("");
+    if kind != "USER_INPUT" {
+        return false;
+    }
+    if let Some(src) = entry.get("source").and_then(Value::as_str) {
+        if matches!(
+            src,
+            "SYSTEM" | "SUBAGENT" | "BACKGROUND_TASK" | "SCHEDULE" | "TOOL"
+        ) {
+            return false;
+        }
+    }
+    let raw = entry.get("content").and_then(Value::as_str).unwrap_or("");
+    if raw.contains("<SYSTEM_MESSAGE>") && !raw.contains("<USER_REQUEST>") {
+        return false;
+    }
+    true
+}
+
+fn extract_planner_text(entry: &Value) -> String {
+    for key in ["response", "text", "content", "message"] {
+        if let Some(s) = entry.get(key).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn extract_error_text(entry: &Value) -> Option<String> {
+    let kind = entry.get("type").and_then(Value::as_str).unwrap_or("");
+    if kind == "ERROR_MESSAGE" || kind == "ERROR" {
+        for key in ["error", "message", "content", "detail"] {
+            if let Some(s) = entry.get(key).and_then(Value::as_str) {
+                let t = s.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_transcript(
+    path: &Path,
+    file_mtime: f64,
+    size_bytes: u64,
+    opts: &ScanOptions,
+) -> Option<SessionInfo> {
+    let (cid, root_opt) = conv_id_and_root(path)?;
+    let (cwd, is_subagent, native_title) = if let Some(ref root) = root_opt {
+        let meta = sesskit_stats::antigravity::read_summary_meta(root, &cid);
+        let title = read_summary_title(root, &cid);
+        (meta.cwd.unwrap_or_default(), meta.is_subagent, title)
+    } else {
+        (String::new(), false, None)
+    };
+    if is_subagent {
+        return None;
+    }
+    if !opts.include_missing_cwd && !cwd_exists(&cwd) {
+        return None;
+    }
+
+    let bytes = std::fs::read(path).ok()?;
+    let mut first_user = String::new();
+    let mut last_user = String::new();
+    let mut last_agent = String::new();
+    let mut last_user_pos: isize = -1;
+    let mut last_agent_pos: isize = -1;
+    let mut last_role: Option<&str> = None;
+    let mut last_had_error = false;
+    let mut event_time: Option<f64> = None;
+
+    for (idx, line) in jsonl::lines(&bytes, 0).enumerate() {
+        let Some(entry) = jsonl::parse(line) else {
+            continue;
+        };
+        if !entry.is_object() {
+            continue;
+        }
+        if let Some(ts) = parse_json_timestamp(entry.get("timestamp"))
+            .or_else(|| parse_json_timestamp(entry.get("created_at")))
+        {
+            event_time = Some(event_time.map_or(ts, |c| c.max(ts)));
+        }
+
+        let pos = idx as isize;
+        let kind = entry.get("type").and_then(Value::as_str).unwrap_or("");
+        if is_human_user_row(&entry) {
+            let raw = entry.get("content").and_then(Value::as_str).unwrap_or("");
+            let text = unwrap_user_request(raw);
+            if !text.is_empty() {
+                if first_user.is_empty() {
+                    first_user = text.clone();
+                }
+                last_user = text;
+                last_user_pos = pos;
+                last_role = Some("user");
+                last_had_error = false;
+            }
+        } else if kind == "PLANNER_RESPONSE" {
+            let has_tool_calls = entry
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            let text = extract_planner_text(&entry);
+            if !text.is_empty() {
+                last_agent = text;
+                last_agent_pos = pos;
+            }
+            last_role = if has_tool_calls {
+                Some("user")
+            } else {
+                Some("assistant")
+            };
+            last_had_error = false;
+        } else if let Some(err_txt) = extract_error_text(&entry) {
+            last_agent = err_txt;
+            last_agent_pos = pos;
+            last_role = Some("assistant");
+            last_had_error = true;
+        }
+    }
+
+    if first_user.is_empty() {
+        return None;
+    }
+
+    let status_tag = if last_had_error {
+        STATUS_ABORTED
+    } else if last_role == Some("user") {
+        STATUS_PENDING
+    } else if last_role == Some("assistant") {
+        STATUS_DONE
+    } else {
+        STATUS_NONE
+    };
+
+    let last_msg_role = if last_user_pos > last_agent_pos {
+        Some("user".to_string())
+    } else if last_agent_pos > last_user_pos {
+        Some("assistant".to_string())
+    } else {
+        None
+    };
+
+    let (mtime, time_source) = effective_session_time(file_mtime, event_time);
+    let short_id: String = cid.chars().take(8).collect();
+    let fallback_title: String = native_title
+        .as_deref()
+        .unwrap_or(&first_user)
+        .chars()
+        .take(60)
+        .collect();
+    let loop_count = sesskit_stats::loops::antigravity_from_bytes(&bytes)
+        .ok()
+        .flatten();
+
+    Some(SessionInfo {
+        source: "antigravity".to_string(),
+        id: cid,
+        short_id,
+        cwd_display: display_cwd(&cwd, &opts.home),
+        cwd,
+        mtime,
+        display_time: format_message_time(mtime),
+        time_source: time_source.to_string(),
+        event_time,
+        file_mtime,
+        size_bytes,
+        size_kb: size_bytes as f64 / 1024.0,
+        native_title,
+        fallback_title,
+        status_tag: status_tag.to_string(),
+        live: false,
+        pid: None,
+        first_user_msg: clip_chars(&first_user, EXCERPT_LIMIT),
+        last_user_msg: clip_chars(&last_user, EXCERPT_LIMIT),
+        last_agent_msg: clip_chars(&last_agent, EXCERPT_LIMIT),
+        last_msg_role,
+        path: path.to_string_lossy().to_string(),
+        loop_count,
+    })
+}
+
+impl RuntimeParser for AntigravityParser {
+    fn id(&self) -> &'static str {
+        "antigravity"
+    }
+
+    fn scan_sessions(&self, opts: &ScanOptions) -> Result<Vec<SessionInfo>, String> {
+        let mut files: Vec<(PathBuf, f64, u64)> = sesskit_stats::antigravity::discover(&opts.home, 0.0)
+            .into_iter()
+            .filter_map(|p| file_mtime_and_size(&p).map(|(m, s)| (p, m, s)))
+            .collect();
+        files.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let scan_cap = opts.limit.saturating_mul(4).max(40);
+        let candidates = &files[..files.len().min(scan_cap)];
+
+        let mut sessions: Vec<SessionInfo> = candidates
+            .par_iter()
+            .filter_map(|(p, mtime, size)| parse_transcript(p, *mtime, *size, opts))
+            .collect();
+
+        sessions.sort_by(|a, b| b.mtime.total_cmp(&a.mtime));
+        sessions.truncate(opts.limit);
+        Ok(sessions)
+    }
+
+    fn load_conversation(
+        &self,
+        session: &SessionInfo,
+        include_errors: bool,
+    ) -> Result<Vec<ConversationMessage>, ApiError> {
+        let bytes = std::fs::read(&session.path).map_err(|e| {
+            ApiError::not_found(format!(
+                "cannot read Antigravity transcript {}: {e}",
+                session.path
+            ))
+        })?;
+        let mut messages: Vec<ConversationMessage> = Vec::new();
+        for line in jsonl::lines(&bytes, 0) {
+            let Some(entry) = jsonl::parse(line) else {
+                continue;
+            };
+            if !entry.is_object() {
+                continue;
+            }
+            let ts = parse_json_timestamp(entry.get("timestamp"))
+                .or_else(|| parse_json_timestamp(entry.get("created_at")));
+            let kind = entry.get("type").and_then(Value::as_str).unwrap_or("");
+            if is_human_user_row(&entry) {
+                let raw = entry.get("content").and_then(Value::as_str).unwrap_or("");
+                let text = unwrap_user_request(raw);
+                if !text.is_empty() {
+                    messages.push(ConversationMessage {
+                        role: "user",
+                        text,
+                        timestamp: ts,
+                    });
+                }
+            } else if kind == "PLANNER_RESPONSE" {
+                let text = extract_planner_text(&entry);
+                if !text.is_empty()
+                    && messages
+                        .last()
+                        .is_none_or(|m| m.role != "assistant" || m.text != text)
+                {
+                    messages.push(ConversationMessage {
+                        role: "assistant",
+                        text,
+                        timestamp: ts,
+                    });
+                }
+            } else if include_errors {
+                if let Some(err_txt) = extract_error_text(&entry) {
+                    messages.push(ConversationMessage {
+                        role: "assistant",
+                        text: err_txt,
+                        timestamp: ts,
+                    });
+                }
+            }
+        }
+        Ok(messages)
+    }
+}

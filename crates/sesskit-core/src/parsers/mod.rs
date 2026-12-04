@@ -1,7 +1,11 @@
 //! Runtime session scanners and conversation loaders.
 
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
+pub mod cursor;
+pub mod kimi;
+pub mod opencode;
 pub mod pi;
 
 use std::path::{Path, PathBuf};
@@ -31,7 +35,11 @@ pub fn registered_parsers() -> Vec<Box<dyn RuntimeParser>> {
     vec![
         Box::new(claude::ClaudeParser),
         Box::new(codex::CodexParser),
+        Box::new(opencode::OpenCodeParser),
+        Box::new(kimi::KimiParser),
+        Box::new(cursor::CursorParser),
         Box::new(pi::PiParser),
+        Box::new(antigravity::AntigravityParser),
     ]
 }
 
@@ -39,7 +47,11 @@ pub fn parser_by_id(id: &str) -> Option<Box<dyn RuntimeParser>> {
     match id {
         "claude" => Some(Box::new(claude::ClaudeParser)),
         "codex" => Some(Box::new(codex::CodexParser)),
+        "opencode" => Some(Box::new(opencode::OpenCodeParser)),
+        "kimi" => Some(Box::new(kimi::KimiParser)),
+        "cursor" => Some(Box::new(cursor::CursorParser)),
         "pi" => Some(Box::new(pi::PiParser)),
+        "antigravity" => Some(Box::new(antigravity::AntigravityParser)),
         _ => None,
     }
 }

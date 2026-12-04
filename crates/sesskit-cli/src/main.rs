@@ -6,7 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
-use sesskit_core::commands::{run_list, run_search, run_show, ListQuery, SearchQuery, ShowQuery};
+use sesskit_core::commands::{
+    run_export, run_list, run_search, run_show, ExportQuery, ListQuery, SearchQuery, ShowQuery,
+};
 use sesskit_core::describe::{describe_all, describe_command};
 use sesskit_core::stats::{build_stats_ledger, StatsGroupBy, StatsQuery};
 use sesskit_core::timeutil::parse_time_bound;
@@ -35,10 +37,7 @@ enum Commands {
     /// Show one session plus plain-text conversation messages
     Show(ShowArgs),
     /// Export full plain-text conversations in a time range
-    Export {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        _rest: Vec<String>,
-    },
+    Export(ExportArgs),
     /// Show preserved native token/cost usage for one session
     Usage {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -180,6 +179,46 @@ struct ShowArgs {
     /// Keep sessions whose project directory was deleted
     #[arg(long)]
     include_missing_cwd: bool,
+    /// Override home directory for session discovery (testing/isolation)
+    #[arg(long)]
+    home: Option<PathBuf>,
+    /// Single-line compact JSON output
+    #[arg(long)]
+    compact: bool,
+    /// Single-line JSON output (same as --compact)
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct ExportArgs {
+    /// Start time bound (YYYY-MM-DD, 'YYYY-MM-DD HH:MM', 7d/24h/30m, or unix timestamp)
+    #[arg(long)]
+    since: Option<String>,
+    /// End time bound (same formats as --since)
+    #[arg(long)]
+    until: Option<String>,
+    /// Limit to one runtime
+    #[arg(long)]
+    runtime: Option<String>,
+    /// Filter by status (done, pending, aborted, unknown)
+    #[arg(long)]
+    status: Option<String>,
+    /// Substring filter on session cwd
+    #[arg(long)]
+    cwd: Option<String>,
+    /// Per-runtime scan depth (default 100)
+    #[arg(long, default_value_t = 100)]
+    limit: usize,
+    /// Include error-only turns in exported conversations
+    #[arg(long)]
+    include_errors: bool,
+    /// Keep sessions whose project directory was deleted
+    #[arg(long)]
+    include_missing_cwd: bool,
+    /// Write exported JSON envelope atomically to a file
+    #[arg(long)]
+    out: Option<PathBuf>,
     /// Override home directory for session discovery (testing/isolation)
     #[arg(long)]
     home: Option<PathBuf>,
@@ -335,6 +374,36 @@ fn cmd_show(args: &ShowArgs) -> Result<(serde_json::Value, bool), ApiError> {
     Ok((run_show(&query)?, compact))
 }
 
+fn cmd_export(args: &ExportArgs) -> Result<(serde_json::Value, bool), ApiError> {
+    let compact = args.compact || args.json;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let since = match &args.since {
+        Some(raw) => Some(parse_time_bound(raw, false, now)?),
+        None => None,
+    };
+    let until = match &args.until {
+        Some(raw) => Some(parse_time_bound(raw, true, now)?),
+        None => None,
+    };
+    let query = ExportQuery {
+        home: resolve_home(args.home.clone())?,
+        runtime: args.runtime.clone(),
+        since,
+        until,
+        status: args.status.clone(),
+        cwd: args.cwd.clone(),
+        limit: args.limit,
+        include_errors: args.include_errors,
+        include_missing_cwd: args.include_missing_cwd,
+        compact,
+        out: args.out.clone(),
+    };
+    Ok((run_export(&query)?, compact))
+}
+
 fn cmd_version(args: &VersionArgs) -> Result<(serde_json::Value, bool), ApiError> {
     Ok((
         serde_json::json!({
@@ -451,7 +520,7 @@ fn main() -> ExitCode {
         Commands::Version(args) => cmd_version(args),
         Commands::Describe(args) => cmd_describe(args),
         Commands::Stats(args) => cmd_stats(args),
-        Commands::Export { .. } => Err(not_migrated("export", "M2")),
+        Commands::Export(args) => cmd_export(args),
         Commands::Share { .. } => Err(not_migrated("share", "M3")),
         Commands::Skills { .. } => Err(not_migrated("skills", "M3")),
         Commands::Verify { .. } => Err(not_migrated("verify", "M3")),

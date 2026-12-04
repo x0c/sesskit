@@ -10,6 +10,22 @@ use crate::models::{
 };
 use crate::parsers::{parser_by_id, registered_parsers, RuntimeParser, ScanOptions};
 use crate::paths::{assert_not_history_path, atomic_write_json};
+use crate::timeutil::format_message_time;
+
+#[derive(Debug, Clone)]
+pub struct ExportQuery {
+    pub home: PathBuf,
+    pub runtime: Option<String>,
+    pub since: Option<f64>,
+    pub until: Option<f64>,
+    pub status: Option<String>,
+    pub cwd: Option<String>,
+    pub limit: usize,
+    pub include_errors: bool,
+    pub include_missing_cwd: bool,
+    pub compact: bool,
+    pub out: Option<PathBuf>,
+}
 
 #[derive(Debug, Clone)]
 pub struct ListQuery {
@@ -478,4 +494,139 @@ pub fn run_show(q: &ShowQuery) -> Result<serde_json::Value, ApiError> {
         },
     );
     Ok(apply_fields(payload, fields.as_deref()))
+}
+
+pub fn run_export(q: &ExportQuery) -> Result<serde_json::Value, ApiError> {
+    if let (Some(s), Some(u)) = (q.since, q.until) {
+        if s > u {
+            return Err(ApiError::usage("since is later than until"));
+        }
+    }
+    let parsers = select_parsers(q.runtime.as_deref())?;
+    let opts = ScanOptions {
+        limit: q.limit,
+        include_missing_cwd: q.include_missing_cwd,
+        home: q.home.clone(),
+    };
+    let (all_sessions, scan_errors) = scan_map(&parsers, &opts);
+    let cwd_needle = q.cwd.as_deref().map(str::to_lowercase);
+
+    let mut candidates: Vec<SessionInfo> = all_sessions
+        .into_iter()
+        .filter(|s| {
+            if let Some(since) = q.since {
+                if s.mtime < since {
+                    return false;
+                }
+            }
+            if let Some(until) = q.until {
+                if s.mtime > until {
+                    return false;
+                }
+            }
+            if let Some(ref st) = q.status {
+                if status_label(&s.status_tag) != st.as_str() {
+                    return false;
+                }
+            }
+            if let Some(ref needle) = cwd_needle {
+                if !s.cwd.to_lowercase().contains(needle) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    // Export emits chronological (oldest-first) order matching Python cmd_export.
+    candidates.sort_by(|a, b| a.mtime.total_cmp(&b.mtime));
+
+    let mut sessions_out: Vec<serde_json::Value> = Vec::new();
+    let mut load_errors: Vec<serde_json::Value> = Vec::new();
+    let mut total_messages_written: usize = 0;
+
+    for session in &candidates {
+        let Some(parser) = parser_by_id(&session.source) else {
+            continue;
+        };
+        let messages = match parser.load_conversation(session, q.include_errors) {
+            Ok(m) => m,
+            Err(exc) => {
+                load_errors.push(serde_json::json!({
+                    "id": session.id,
+                    "runtime": session.source,
+                    "error": exc.message,
+                }));
+                continue;
+            }
+        };
+        total_messages_written += messages.len();
+        let mut payload = session.to_cli_payload(None);
+        let msg_json: Vec<serde_json::Value> =
+            messages.iter().map(ConversationMessage::to_cli_json).collect();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("messages".to_string(), serde_json::Value::Array(msg_json));
+            obj.insert(
+                "message_count_total".to_string(),
+                serde_json::json!(messages.len()),
+            );
+        }
+        sessions_out.push(payload);
+    }
+
+    let range = serde_json::json!({
+        "since": q.since,
+        "until": q.until,
+        "since_display": q.since.map(format_message_time),
+        "until_display": q.until.map(format_message_time),
+    });
+
+    let mut data = serde_json::json!({
+        "range": range,
+        "count": sessions_out.len(),
+        "scan_limit": q.limit,
+        "include_missing_cwd": q.include_missing_cwd,
+        "sessions": sessions_out,
+    });
+    if !load_errors.is_empty() {
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert(
+                "load_errors".to_string(),
+                serde_json::Value::Array(load_errors.clone()),
+            );
+        }
+    }
+    if !scan_errors.is_empty() {
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert(
+                "scan_errors".to_string(),
+                serde_json::to_value(scan_errors).unwrap_or_default(),
+            );
+        }
+    }
+
+    let Some(ref out_path) = q.out else {
+        return Ok(data);
+    };
+
+    let protected: Vec<PathBuf> = candidates
+        .iter()
+        .filter(|s| !s.path.is_empty())
+        .map(|s| PathBuf::from(&s.path))
+        .collect();
+    assert_not_history_path(out_path, &protected).map_err(ApiError::usage)?;
+    let env = ok(&data);
+    let written = atomic_write_json(out_path, &env, q.compact)
+        .map_err(|e| ApiError::new("usage_error", e.to_string(), EXIT_USAGE))?;
+    let output_bytes = std::fs::metadata(&written).map(|m| m.len()).unwrap_or(0);
+
+    Ok(serde_json::json!({
+        "output_path": written.to_string_lossy(),
+        "output_bytes": output_bytes,
+        "session_count": data["count"],
+        "message_count_total": total_messages_written,
+        "range": data["range"],
+        "sessions_omitted": true,
+        "load_error_count": load_errors.len(),
+    }))
 }

@@ -255,6 +255,43 @@ def test_list_search_show_isolated_fixtures(tmp_path: Path) -> None:
     assert rs_clobber.returncode == 2
     assert json.loads(rs_clobber.stdout)["error"]["code"] == "usage_error"
 
+    # Export command: chronological order, --out atomic write, inverted range usage_error
+    exp_bad = _run_rs("export", "--since", "2026-12-10", "--until", "2026-12-01", "--home", str(tmp_path))
+    assert exp_bad.returncode == 2
+    assert json.loads(exp_bad.stdout)["error"]["code"] == "usage_error"
+
+    exp_file = tmp_path / "batch_export.json"
+    exp_ok = _run_rs("export", "--runtime", "pi", "--out", str(exp_file), "--home", str(tmp_path), "--compact")
+    assert exp_ok.returncode == 0
+    exp_summary = json.loads(exp_ok.stdout)["data"]
+    assert exp_summary["session_count"] == 2
+    assert exp_summary["sessions_omitted"] is True
+    written = json.loads(exp_file.read_text(encoding="utf-8"))
+    assert written["ok"] is True
+    assert written["data"]["count"] == 2
+
+    # Kimi v1.5 isolated fixture
+    kimi_sdir = tmp_path / ".kimi-code" / "sessions" / "wd_proj" / "session_kimi_5555"
+    kimi_sdir.mkdir(parents=True)
+    (kimi_sdir / "state.json").write_text(
+        json.dumps({"id": "session_kimi_5555", "cwd": str(proj), "lastTurnReason": "completed"}),
+        encoding="utf-8",
+    )
+    _write_jsonl(
+        kimi_sdir / "agents" / "main" / "wire.jsonl",
+        [
+            {"type": "turn.prompt", "input": "hello kimi v1.5", "time": 1796360000000},
+            {"type": "context.append_message", "message": {"role": "assistant", "content": "kimi reply ok"}, "time": 1796360005000},
+            {"type": "turn.ended", "reason": "completed", "time": 1796360006000},
+        ],
+    )
+    rs_kimi = _run_rs("list", "--runtime", "kimi", "--home", str(tmp_path), "--compact")
+    assert rs_kimi.returncode == 0
+    kimi_rows = json.loads(rs_kimi.stdout)["data"]["sessions"]
+    assert len(kimi_rows) == 1
+    assert kimi_rows[0]["id"] == "session_kimi_5555"
+    assert kimi_rows[0]["status"] == "done"
+
 
 @pytest.mark.parametrize("runtime", ["pi", "codex"])
 def test_live_list_and_show_parity(runtime: str) -> None:
