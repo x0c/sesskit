@@ -98,7 +98,11 @@ fn is_process_tracked_runtime(runtime: &str) -> bool {
 /// `.../<root>/presence/<session_id>.lock`.
 fn antigravity_presence_session_id(path: &str) -> Option<&str> {
     let p = Path::new(path);
-    if p.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()) != Some("presence") {
+    if p.parent()
+        .and_then(|d| d.file_name())
+        .and_then(|s| s.to_str())
+        != Some("presence")
+    {
         return None;
     }
     let name = p.file_name()?.to_str()?;
@@ -136,7 +140,9 @@ fn flag_value<'a>(args: &'a [String], names: &[&str]) -> Option<&'a str> {
 
 fn argv_session_hint(runtime: &str, args: &[String]) -> Option<ArgvSessionHint> {
     match runtime {
-        "antigravity" => flag_value(args, &["--conversation"]).map(|v| ArgvSessionHint::Id(v.to_owned())),
+        "antigravity" => {
+            flag_value(args, &["--conversation"]).map(|v| ArgvSessionHint::Id(v.to_owned()))
+        }
         "pi" => {
             if let Some(v) = flag_value(args, &["--session"]) {
                 if v.contains('/') || v.ends_with(".jsonl") {
@@ -265,7 +271,7 @@ mod macos_proc {
                 0,
             )
         };
-        if rc != 0 || size < 4 || size > 256 * 1024 {
+        if rc != 0 || !(4..=256 * 1024).contains(&size) {
             return Vec::new();
         }
         let mut buf = vec![0u8; size];
@@ -661,9 +667,7 @@ fn apply_with_snapshot(
     let mut bare_pi_procs: Vec<(u32, u64, String)> = processes
         .iter()
         .filter(|(&pid, p)| {
-            p.runtime == "pi"
-                && !claimed_pids.contains(&pid)
-                && !explicit_pi_pids.contains(&pid)
+            p.runtime == "pi" && !claimed_pids.contains(&pid) && !explicit_pi_pids.contains(&pid)
         })
         .filter_map(|(&pid, p)| {
             let cwd = p.cwd.as_deref().map(canonical_path_str)?;
@@ -767,16 +771,21 @@ mod tests {
 
     #[test]
     fn detects_runtime_from_interpreter_argv() {
+        assert_eq!(runtime_from_args(&["pi".into()]), Some("pi"));
         assert_eq!(
-            runtime_from_args(&["pi".into()]),
+            runtime_from_args(&[
+                "/opt/homebrew/bin/node".into(),
+                "/opt/homebrew/bin/pi".into()
+            ]),
             Some("pi")
         );
         assert_eq!(
-            runtime_from_args(&["/opt/homebrew/bin/node".into(), "/opt/homebrew/bin/pi".into()]),
-            Some("pi")
-        );
-        assert_eq!(
-            runtime_from_args(&["node".into(), "/usr/local/bin/claude".into(), "--resume".into(), "abc".into()]),
+            runtime_from_args(&[
+                "node".into(),
+                "/usr/local/bin/claude".into(),
+                "--resume".into(),
+                "abc".into()
+            ]),
             Some("claude")
         );
         assert_eq!(
@@ -807,10 +816,15 @@ mod tests {
                     "d6cd5b8a-78c1-44c7-8943-62ebf68f67bd".into()
                 ]
             ),
-            Some(ArgvSessionHint::Id("d6cd5b8a-78c1-44c7-8943-62ebf68f67bd".into()))
+            Some(ArgvSessionHint::Id(
+                "d6cd5b8a-78c1-44c7-8943-62ebf68f67bd".into()
+            ))
         );
         assert_eq!(
-            argv_session_hint("codex", &["codex".into(), "resume".into(), "01a1ce57".into()]),
+            argv_session_hint(
+                "codex",
+                &["codex".into(), "resume".into(), "01a1ce57".into()]
+            ),
             Some(ArgvSessionHint::Id("01a1ce57".into()))
         );
     }

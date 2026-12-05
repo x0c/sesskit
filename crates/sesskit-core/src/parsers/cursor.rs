@@ -225,7 +225,10 @@ fn parse_chat(dir: &Path, opts: &ScanOptions) -> Option<SessionInfo> {
 
 /// Fast SQLite LIKE prefilter for `search --deep` on Cursor `store.db` + `prompt_history.json`.
 pub(crate) fn might_contain_all_ascii_ci(path: &str, keywords: &[String]) -> bool {
-    if keywords.iter().any(|kw| kw.contains('%') || kw.contains('_')) {
+    if keywords
+        .iter()
+        .any(|kw| kw.contains('%') || kw.contains('_'))
+    {
         return true;
     }
     let (dir, store) = history_paths(Path::new(path));

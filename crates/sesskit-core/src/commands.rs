@@ -286,9 +286,9 @@ fn is_raw_prefilter_safe(keywords: &[String]) -> bool {
         && keywords.iter().all(|kw| {
             !kw.is_empty()
                 && kw.len() <= 256
-                && kw.bytes().all(|b| {
-                    b.is_ascii() && !matches!(b, b'\\' | b'"' | b'\n' | b'\r' | b'\t')
-                })
+                && kw
+                    .bytes()
+                    .all(|b| b.is_ascii() && !matches!(b, b'\\' | b'"' | b'\n' | b'\r' | b'\t'))
         })
 }
 
@@ -418,10 +418,9 @@ pub fn run_search(q: &SearchQuery) -> Result<serde_json::Value, ApiError> {
                         &session.id,
                         &keywords,
                     ),
-                    "cursor" => crate::parsers::cursor::might_contain_all_ascii_ci(
-                        &session.path,
-                        &keywords,
-                    ),
+                    "cursor" => {
+                        crate::parsers::cursor::might_contain_all_ascii_ci(&session.path, &keywords)
+                    }
                     _ => true,
                 };
                 if !might_match {

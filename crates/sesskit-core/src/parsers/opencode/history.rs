@@ -34,7 +34,6 @@ fn has_row(conn: &Connection, sql: &str, id: &str) -> Result<bool, ApiError> {
         .map_err(unreadable)
 }
 
-
 fn json(
     row: &Row<'_>,
     column: usize,
@@ -293,7 +292,11 @@ impl SchemaFlags {
     }
 }
 
-fn family_with_schema(conn: &Connection, schema: SchemaFlags, id: &str) -> Result<Family, ApiError> {
+fn family_with_schema(
+    conn: &Connection,
+    schema: SchemaFlags,
+    id: &str,
+) -> Result<Family, ApiError> {
     let v1 = schema.has_message && schema.has_part;
     if v1
         && schema.has_session
@@ -410,7 +413,10 @@ pub(crate) fn visit_history(
 /// Fast SQLite LIKE prefilter for `search --deep`: avoids JSON parsing for
 /// OpenCode sessions whose raw `data` columns cannot possibly match all ASCII keywords.
 pub(crate) fn might_contain_all_ascii_ci(path: &Path, id: &str, keywords: &[String]) -> bool {
-    if keywords.iter().any(|kw| kw.contains('%') || kw.contains('_')) {
+    if keywords
+        .iter()
+        .any(|kw| kw.contains('%') || kw.contains('_'))
+    {
         return true;
     }
     let patterns: Vec<String> = keywords.iter().map(|kw| format!("%{kw}%")).collect();

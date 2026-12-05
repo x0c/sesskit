@@ -202,9 +202,12 @@ pub(crate) fn visit_history(
                 let tool_result = line.len() >= 4096
                     && matches!(jsonl::top_level(line, [b"message"])[0], Some(jsonl::Raw::Obj(m))
                         if jsonl::top_level(m, [b"role"])[0].and_then(jsonl::Raw::str) == Some("toolResult"));
-                let profile = if tool_result { "pi_tool_result" } else { "pi_list" };
-                sesskit_stats::projection::listing_value(line, profile)
-                    .filter(Value::is_object)
+                let profile = if tool_result {
+                    "pi_tool_result"
+                } else {
+                    "pi_list"
+                };
+                sesskit_stats::projection::listing_value(line, profile).filter(Value::is_object)
             }
             HistoryDetail::Transcript { keep_output } => {
                 if !keep_output
