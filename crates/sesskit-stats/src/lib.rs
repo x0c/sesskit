@@ -98,7 +98,7 @@ pub fn discover(home: &Path, window: &Window) -> Sources {
     s
 }
 
-/// Read every discovered session in parallel.
+/// Read every discovered session in parallel with bounded concurrency to cap peak RSS.
 pub fn collect(home: &Path, window: &Window) -> Vec<SessionStats> {
     let sources = discover(home, window);
     let jobs: Vec<(Runtime, PathBuf)> = sources
@@ -114,17 +114,24 @@ pub fn collect(home: &Path, window: &Window) -> Vec<SessionStats> {
                 .map(|p| (Runtime::Antigravity, p)),
         )
         .collect();
+
     let (mut files, dbs): (Vec<SessionStats>, Vec<SessionStats>) = rayon::join(
         || {
-            jobs.par_iter()
-                .filter_map(|(rt, path)| match rt {
-                    Runtime::Claude => claude::read(path, window),
-                    Runtime::Codex => codex::read(path, window),
-                    Runtime::Pi => pi::read(path, window),
-                    Runtime::Antigravity => antigravity::read(path, window),
-                    Runtime::Opencode => None,
-                })
-                .collect()
+            let width = rayon::current_num_threads().clamp(1, 4);
+            let run_files = || {
+                jobs.par_iter()
+                    .filter_map(|(rt, path)| read_job(*rt, path, window))
+                    .collect::<Vec<_>>()
+            };
+            if rayon::current_num_threads() > width {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(width)
+                    .build()
+                    .map(|pool| pool.install(run_files))
+                    .unwrap_or_else(|_| run_files())
+            } else {
+                run_files()
+            }
         },
         || {
             sources
@@ -144,4 +151,14 @@ pub fn collect(home: &Path, window: &Window) -> Vec<SessionStats> {
     });
     files.dedup_by(|a, b| a.runtime == b.runtime && a.id == b.id);
     files
+}
+
+fn read_job(rt: Runtime, path: &Path, window: &Window) -> Option<SessionStats> {
+    match rt {
+        Runtime::Claude => claude::read(path, window),
+        Runtime::Codex => codex::read(path, window),
+        Runtime::Pi => pi::read(path, window),
+        Runtime::Antigravity => antigravity::read(path, window),
+        Runtime::Opencode => None,
+    }
 }

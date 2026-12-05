@@ -34,41 +34,6 @@ fn has_row(conn: &Connection, sql: &str, id: &str) -> Result<bool, ApiError> {
         .map_err(unreadable)
 }
 
-fn family(conn: &Connection, id: &str) -> Result<Family, ApiError> {
-    let v1 = table_exists(conn, "message") && table_exists(conn, "part");
-    if v1
-        && table_exists(conn, "session")
-        && has_row(conn, "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1)", id)?
-    {
-        return Ok(Family::V1);
-    }
-    if table_exists(conn, "session_message")
-        && (has_row(
-            conn,
-            "SELECT EXISTS(SELECT 1 FROM session_message WHERE session_id=?1)",
-            id,
-        )? || (table_exists(conn, "session_v2")
-            && has_row(
-                conn,
-                "SELECT EXISTS(SELECT 1 FROM session_v2 WHERE id=?1)",
-                id,
-            )?))
-    {
-        return Ok(Family::V2);
-    }
-    if v1
-        && has_row(
-            conn,
-            "SELECT EXISTS(SELECT 1 FROM message WHERE session_id=?1)",
-            id,
-        )?
-    {
-        return Ok(Family::V1);
-    }
-    Err(ApiError::not_found(format!(
-        "OpenCode history not found for {id}"
-    )))
-}
 
 fn json(
     row: &Row<'_>,
@@ -307,19 +272,128 @@ fn visit_v1(
     Ok(())
 }
 
-fn visit_snapshot(
+#[derive(Clone, Copy)]
+struct SchemaFlags {
+    has_message: bool,
+    has_part: bool,
+    has_session: bool,
+    has_session_message: bool,
+    has_session_v2: bool,
+}
+
+impl SchemaFlags {
+    fn probe(conn: &Connection) -> Self {
+        Self {
+            has_message: table_exists(conn, "message"),
+            has_part: table_exists(conn, "part"),
+            has_session: table_exists(conn, "session"),
+            has_session_message: table_exists(conn, "session_message"),
+            has_session_v2: table_exists(conn, "session_v2"),
+        }
+    }
+}
+
+fn family_with_schema(conn: &Connection, schema: SchemaFlags, id: &str) -> Result<Family, ApiError> {
+    let v1 = schema.has_message && schema.has_part;
+    if v1
+        && schema.has_session
+        && has_row(conn, "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1)", id)?
+    {
+        return Ok(Family::V1);
+    }
+    if schema.has_session_message
+        && (has_row(
+            conn,
+            "SELECT EXISTS(SELECT 1 FROM session_message WHERE session_id=?1)",
+            id,
+        )? || (schema.has_session_v2
+            && has_row(
+                conn,
+                "SELECT EXISTS(SELECT 1 FROM session_v2 WHERE id=?1)",
+                id,
+            )?))
+    {
+        return Ok(Family::V2);
+    }
+    if v1
+        && has_row(
+            conn,
+            "SELECT EXISTS(SELECT 1 FROM message WHERE session_id=?1)",
+            id,
+        )?
+    {
+        return Ok(Family::V1);
+    }
+    Err(ApiError::not_found(format!(
+        "OpenCode history not found for {id}"
+    )))
+}
+
+struct CachedOpenCodeConn {
+    path: std::path::PathBuf,
+    conn: Connection,
+    schema: SchemaFlags,
+}
+
+thread_local! {
+    static OPENCODE_RO_CONN: std::cell::RefCell<Option<CachedOpenCodeConn>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn with_ro_conn<T>(
+    path: &Path,
+    f: impl FnOnce(&mut Connection, SchemaFlags) -> Result<T, ApiError>,
+) -> Result<T, ApiError> {
+    OPENCODE_RO_CONN.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let needs_open = match slot.as_ref() {
+            Some(c) => c.path != path,
+            None => true,
+        };
+        if needs_open {
+            let conn = connect_ro(path).map_err(unreadable)?;
+            let schema = SchemaFlags::probe(&conn);
+            *slot = Some(CachedOpenCodeConn {
+                path: path.to_path_buf(),
+                conn,
+                schema,
+            });
+        }
+        let cached = slot.as_mut().unwrap();
+        let schema = cached.schema;
+        let res = f(&mut cached.conn, schema);
+        if res.is_err() {
+            *slot = None;
+        }
+        res
+    })
+}
+
+fn visit_snapshot_with_schema(
     conn: &mut Connection,
+    schema: SchemaFlags,
     id: &str,
     detail: Detail,
     visit: impl FnMut(Event<'_>),
 ) -> Result<(), ApiError> {
     // Pin one revision before family detection and release it before returning.
     let tx = conn.transaction().map_err(unreadable)?;
-    match family(&tx, id)? {
+    match family_with_schema(&tx, schema, id)? {
         Family::V1 => visit_v1(&tx, id, detail, visit)?,
         Family::V2 => visit_v2(&tx, id, detail, visit)?,
     }
     tx.commit().map_err(unreadable)
+}
+
+#[cfg(test)]
+fn visit_snapshot(
+    conn: &mut Connection,
+    id: &str,
+    detail: Detail,
+    visit: impl FnMut(Event<'_>),
+) -> Result<(), ApiError> {
+    let schema = SchemaFlags::probe(conn);
+    visit_snapshot_with_schema(conn, schema, id, detail, visit)
 }
 
 pub(crate) fn visit_history(
@@ -328,6 +402,53 @@ pub(crate) fn visit_history(
     detail: Detail,
     visit: impl FnMut(Event<'_>),
 ) -> Result<(), ApiError> {
-    let mut conn = connect_ro(path).map_err(unreadable)?;
-    visit_snapshot(&mut conn, id, detail, visit)
+    with_ro_conn(path, |conn, schema| {
+        visit_snapshot_with_schema(conn, schema, id, detail, visit)
+    })
+}
+
+/// Fast SQLite LIKE prefilter for `search --deep`: avoids JSON parsing for
+/// OpenCode sessions whose raw `data` columns cannot possibly match all ASCII keywords.
+pub(crate) fn might_contain_all_ascii_ci(path: &Path, id: &str, keywords: &[String]) -> bool {
+    if keywords.iter().any(|kw| kw.contains('%') || kw.contains('_')) {
+        return true;
+    }
+    let patterns: Vec<String> = keywords.iter().map(|kw| format!("%{kw}%")).collect();
+    with_ro_conn(path, |conn, schema| {
+        let fam = match family_with_schema(conn, schema, id) {
+            Ok(f) => f,
+            Err(_) => return Ok(true),
+        };
+        match fam {
+            Family::V2 => {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM session_message WHERE session_id=?1 AND data LIKE ?2)",
+                    )
+                    .map_err(unreadable)?;
+                for pat in &patterns {
+                    let hit: bool = stmt.query_row([id, pat.as_str()], |r| r.get(0)).unwrap_or(true);
+                    if !hit {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Family::V1 => {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM part WHERE session_id=?1 AND data LIKE ?2)",
+                    )
+                    .map_err(unreadable)?;
+                for pat in &patterns {
+                    let hit: bool = stmt.query_row([id, pat.as_str()], |r| r.get(0)).unwrap_or(true);
+                    if !hit {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+        }
+    })
+    .unwrap_or(true)
 }

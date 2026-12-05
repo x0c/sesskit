@@ -526,17 +526,35 @@ impl RuntimeParser for CodexParser {
 
 /// Project one locally resolved session through the same plain-message filter
 /// for callers that need either text alone or the native message record ID.
+/// Streams the JSONL file via a 64 KiB `BufReader` to avoid buffering giant files in RAM.
 pub(crate) fn read_messages<T>(
     path: &str,
     include_errors: bool,
     mut project: impl FnMut(ConversationMessage, crate::activity::Record<'_>) -> T,
 ) -> Result<Vec<T>, ApiError> {
-    let bytes = std::fs::read(path).map_err(|e| {
+    use std::io::{BufRead, BufReader};
+    let file = std::fs::File::open(path).map_err(|e| {
         ApiError::not_found(format!("cannot read Codex session history {path}: {e}"))
     })?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line_buf = Vec::with_capacity(8 * 1024);
     let mut messages = Vec::new();
     let mut previous: Option<(ConversationMessage, Option<String>)> = None;
-    for line in jsonl::lines(&bytes, 0) {
+    loop {
+        line_buf.clear();
+        let n = reader.read_until(b'\n', &mut line_buf).map_err(|e| {
+            ApiError::not_found(format!("cannot read Codex session history {path}: {e}"))
+        })?;
+        if n == 0 || line_buf.last() != Some(&b'\n') {
+            break;
+        }
+        let mut line = &line_buf[..line_buf.len() - 1];
+        if line.last() == Some(&b'\r') {
+            line = &line[..line.len() - 1];
+        }
+        if line.is_empty() {
+            continue;
+        }
         let Some(entry) = sesskit_stats::projection::listing_value(line, "codex_list") else {
             continue;
         };

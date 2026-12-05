@@ -176,12 +176,37 @@ pub(crate) fn visit_history(
     detail: HistoryDetail,
     mut visit: impl FnMut(Event<'_>),
 ) -> Result<(), ApiError> {
-    let bytes = std::fs::read(path)
+    use std::io::{BufRead, BufReader};
+    let file = std::fs::File::open(path)
         .map_err(|e| ApiError::not_found(format!("cannot read Pi history {path}: {e}")))?;
-    let entries = match detail {
-        HistoryDetail::Conversation => parse_entries(&bytes),
-        HistoryDetail::Transcript { keep_output } => jsonl::lines(&bytes, 0)
-            .filter_map(|line| {
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line_buf = Vec::with_capacity(8 * 1024);
+    let mut entries = Vec::new();
+    loop {
+        line_buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut line_buf)
+            .map_err(|e| ApiError::not_found(format!("cannot read Pi history {path}: {e}")))?;
+        if n == 0 || line_buf.last() != Some(&b'\n') {
+            break;
+        }
+        let mut line = &line_buf[..line_buf.len() - 1];
+        if line.last() == Some(&b'\r') {
+            line = &line[..line.len() - 1];
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let parsed = match detail {
+            HistoryDetail::Conversation => {
+                let tool_result = line.len() >= 4096
+                    && matches!(jsonl::top_level(line, [b"message"])[0], Some(jsonl::Raw::Obj(m))
+                        if jsonl::top_level(m, [b"role"])[0].and_then(jsonl::Raw::str) == Some("toolResult"));
+                let profile = if tool_result { "pi_tool_result" } else { "pi_list" };
+                sesskit_stats::projection::listing_value(line, profile)
+                    .filter(Value::is_object)
+            }
+            HistoryDetail::Transcript { keep_output } => {
                 if !keep_output
                     && line.len() >= 4096
                     && matches!(jsonl::top_level(line, [b"message"])[0], Some(jsonl::Raw::Obj(m))
@@ -191,9 +216,12 @@ pub(crate) fn visit_history(
                 } else {
                     jsonl::parse(line)
                 }
-            })
-            .collect(),
-    };
+            }
+        };
+        if let Some(v) = parsed {
+            entries.push(v);
+        }
+    }
     for entry in active_messages(&entries) {
         if let Some(msg) = entry.get("message") {
             let timestamp = parse_json_timestamp(entry.get("timestamp"))
@@ -253,7 +281,7 @@ fn visit_assistant<'a>(
     mut visit: impl FnMut(Kind<'a>),
 ) {
     let mut has_text = false;
-    let mut has_legacy_reply = false;
+    let mut has_legacy_text = false;
     if let Some(text) = nonblank(content) {
         visit(Kind::AssistantText(text));
         has_text = true;
@@ -279,12 +307,11 @@ fn visit_assistant<'a>(
                         name: part["name"].as_str().unwrap_or("tool"),
                         input: part.get("arguments").or_else(|| part.get("input")),
                     });
-                    has_legacy_reply = true;
                 }
                 _ => {
                     if let Some(text) = nonblank(Some(part)) {
                         visit(Kind::LegacyAssistantText(text));
-                        has_legacy_reply = true;
+                        has_legacy_text = true;
                     }
                 }
             }
@@ -294,7 +321,7 @@ fn visit_assistant<'a>(
         if let Some(text) = nonblank(message.get("errorMessage")) {
             visit(Kind::ErrorOnly {
                 text,
-                legacy_transcript: !has_legacy_reply,
+                legacy_transcript: !has_legacy_text,
             });
         }
     }
@@ -623,5 +650,33 @@ mod tests {
             {"type":"text","text":"Second"}
         ]);
         assert_eq!(extract_content_text(Some(&content)), "First\n\nSecond");
+    }
+
+    #[test]
+    fn error_message_with_tool_call_projects_into_both_conversation_and_transcript() {
+        let msg = json!({
+            "role": "assistant",
+            "stopReason": "error",
+            "errorMessage": "Codex error: flagged mid-turn",
+            "content": [
+                {"type": "thinking", "thinking": "checking"},
+                {"type": "toolCall", "id": "c1", "name": "bash", "arguments": {"cmd": "ls"}}
+            ]
+        });
+        let mut saw_error_in_transcript = false;
+        super::visit_assistant(&msg, msg.get("content"), |kind| {
+            if let crate::activity::Kind::ErrorOnly {
+                text,
+                legacy_transcript,
+            } = kind
+            {
+                assert_eq!(text, "Codex error: flagged mid-turn");
+                saw_error_in_transcript = legacy_transcript;
+            }
+        });
+        assert!(
+            saw_error_in_transcript,
+            "error-only assistant turn with toolCall must keep legacy_transcript=true"
+        );
     }
 }

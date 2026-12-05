@@ -223,6 +223,37 @@ fn parse_chat(dir: &Path, opts: &ScanOptions) -> Option<SessionInfo> {
     parse_chat_raw(dir, &opts.home).and_then(|info| finalize_session(info, opts, None))
 }
 
+/// Fast SQLite LIKE prefilter for `search --deep` on Cursor `store.db` + `prompt_history.json`.
+pub(crate) fn might_contain_all_ascii_ci(path: &str, keywords: &[String]) -> bool {
+    if keywords.iter().any(|kw| kw.contains('%') || kw.contains('_')) {
+        return true;
+    }
+    let (dir, store) = history_paths(Path::new(path));
+    if let Ok(conn) = connect_ro(&store) {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT EXISTS(SELECT 1 FROM blobs WHERE substr(data,1,1)=X'7B' AND CAST(data AS TEXT) LIKE ?1)",
+        ) {
+            let mut all_in_blobs = true;
+            for kw in keywords {
+                let pat = format!("%{kw}%");
+                let hit: bool = stmt.query_row([pat.as_str()], |r| r.get(0)).unwrap_or(true);
+                if !hit {
+                    all_in_blobs = false;
+                    break;
+                }
+            }
+            if all_in_blobs {
+                return true;
+            }
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string(dir.join("prompt_history.json")) {
+        let low = raw.to_lowercase();
+        return keywords.iter().all(|kw| low.contains(kw.as_str()));
+    }
+    false
+}
+
 fn load_store(path: &Path) -> Result<Vec<ConversationMessage>, String> {
     let conn = connect_ro(path)?;
     let mut stmt = conn
@@ -235,6 +266,12 @@ fn load_store(path: &Path) -> Result<Vec<ConversationMessage>, String> {
         let Ok(bytes) = raw.as_blob() else {
             continue;
         };
+        // Fast skip for giant tool/system blobs before JSON deserialization.
+        if memchr::memmem::find(bytes, b"\"user\"").is_none()
+            && memchr::memmem::find(bytes, b"\"assistant\"").is_none()
+        {
+            continue;
+        }
         let Some(obj) = sesskit_stats::projection::listing_value(bytes, "cursor_text") else {
             continue;
         };

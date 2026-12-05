@@ -99,13 +99,35 @@ fn scan_map(
     opts: &ScanOptions,
     loop_count: bool,
 ) -> (Vec<SessionInfo>, BTreeMap<String, String>) {
+    use rayon::prelude::*;
+    let results: Vec<(String, Result<Vec<SessionInfo>, String>)> = if parsers.len() > 1 {
+        parsers
+            .par_iter()
+            .map(|parser| {
+                (
+                    parser.id().to_string(),
+                    parser.scan_projected(opts, loop_count),
+                )
+            })
+            .collect()
+    } else {
+        parsers
+            .iter()
+            .map(|parser| {
+                (
+                    parser.id().to_string(),
+                    parser.scan_projected(opts, loop_count),
+                )
+            })
+            .collect()
+    };
     let mut sessions = Vec::new();
     let mut scan_errors = BTreeMap::new();
-    for parser in parsers {
-        match parser.scan_projected(opts, loop_count) {
+    for (id, res) in results {
+        match res {
             Ok(mut rows) => sessions.append(&mut rows),
             Err(e) => {
-                scan_errors.insert(parser.id().to_string(), e);
+                scan_errors.insert(id, e);
             }
         }
     }
@@ -259,11 +281,82 @@ fn conversation_matches(messages: &[ConversationMessage], keywords: &[String]) -
     missing.is_empty()
 }
 
+fn is_raw_prefilter_safe(keywords: &[String]) -> bool {
+    !keywords.is_empty()
+        && keywords.iter().all(|kw| {
+            !kw.is_empty()
+                && kw.len() <= 256
+                && kw.bytes().all(|b| {
+                    b.is_ascii() && !matches!(b, b'\\' | b'"' | b'\n' | b'\r' | b'\t')
+                })
+        })
+}
+
+fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    let end = haystack.len() - needle_lower.len();
+    let mut pos = 0usize;
+    while pos <= end {
+        let Some(rel) = memchr::memchr2(first, first_upper, &haystack[pos..=end]) else {
+            return false;
+        };
+        let idx = pos + rel;
+        if haystack[idx..idx + needle_lower.len()].eq_ignore_ascii_case(needle_lower) {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
+}
+
+/// Streaming 64 KiB chunked case-insensitive ASCII prefilter for JSONL files.
+/// Returns `true` if the file might contain all keywords (or cannot be prefiltered).
+fn jsonl_might_contain_all(path: &str, keywords: &[String]) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return true;
+    };
+    let max_kw = keywords.iter().map(String::len).max().unwrap_or(0);
+    let overlap = max_kw.saturating_sub(1);
+    let mut buf = vec![0u8; 64 * 1024 + overlap];
+    let mut carry = 0usize;
+    let mut remaining: Vec<&[u8]> = keywords.iter().map(String::as_bytes).collect();
+    loop {
+        let Ok(n) = file.read(&mut buf[carry..]) else {
+            return true;
+        };
+        if n == 0 {
+            break;
+        }
+        let total = carry + n;
+        let slice = &buf[..total];
+        remaining.retain(|kw| !find_ascii_ci(slice, kw));
+        if remaining.is_empty() {
+            return true;
+        }
+        if overlap > 0 && total > overlap {
+            buf.copy_within(total - overlap..total, 0);
+            carry = overlap;
+        } else {
+            carry = total.min(overlap);
+        }
+    }
+    remaining.is_empty()
+}
+
 pub fn run_search(q: &SearchQuery) -> Result<serde_json::Value, ApiError> {
     if q.keywords.is_empty() {
         return Err(ApiError::usage("at least one search keyword is required"));
     }
     let keywords: Vec<String> = q.keywords.iter().map(|k| k.to_lowercase()).collect();
+    let can_prefilter = is_raw_prefilter_safe(&keywords);
     let parsers = select_parsers(q.runtime.as_deref())?;
     let opts = ScanOptions {
         limit: q.limit,
@@ -315,6 +408,26 @@ pub fn run_search(q: &SearchQuery) -> Result<serde_json::Value, ApiError> {
                 snippet: None,
             })
         } else if q.deep {
+            if can_prefilter && !session.path.is_empty() {
+                let might_match = match session.source.as_str() {
+                    "codex" | "claude" | "pi" | "kimi" => {
+                        jsonl_might_contain_all(&session.path, &keywords)
+                    }
+                    "opencode" => crate::parsers::opencode::history::might_contain_all_ascii_ci(
+                        Path::new(&session.path),
+                        &session.id,
+                        &keywords,
+                    ),
+                    "cursor" => crate::parsers::cursor::might_contain_all_ascii_ci(
+                        &session.path,
+                        &keywords,
+                    ),
+                    _ => true,
+                };
+                if !might_match {
+                    return None;
+                }
+            }
             let parser = parser_by_id(&session.source)?;
             let messages = parser.load_conversation(session, false).ok()?;
             if conversation_matches(&messages, &keywords) {
