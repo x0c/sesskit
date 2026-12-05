@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Skip Rust CI checks if only documentation files changed in the pushed commits.
+if git rev-parse --verify @{u} >/dev/null 2>&1; then
+  changed="$(git diff --name-only @{u}..HEAD || true)"
+  if [[ -n "$changed" ]] && ! printf '%s\n' "$changed" | grep -qvE '(^docs/|\.md$|^LICENSE|^\.gitignore$)'; then
+    exit 0
+  fi
+fi
+
+echo "[pre-push] Running CI parity checks (fmt, clippy, test)..."
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --workspace --all-features --locked --quiet

@@ -470,19 +470,23 @@ fn normalize_claude_user_text(raw: &str) -> Option<String> {
 }
 
 fn claude_usage(msg: &Value, line: usize) -> Option<Usage> {
-    let u = msg.get("usage")?;
+    let u = msg.get("usage");
     non_empty_usage(
         model_name(msg.get("model")),
-        u64_opt(u.get("input_tokens")),
-        u64_opt(u.get("output_tokens")),
-        u64_opt(
-            u.get("cache_read_input_tokens")
-                .or_else(|| u.get("cache_read_tokens")),
-        ),
-        u64_opt(
-            u.get("cache_creation_input_tokens")
-                .or_else(|| u.get("cache_write_tokens")),
-        ),
+        u.and_then(|v| u64_opt(v.get("input_tokens"))),
+        u.and_then(|v| u64_opt(v.get("output_tokens"))),
+        u.and_then(|v| {
+            u64_opt(
+                v.get("cache_read_input_tokens")
+                    .or_else(|| v.get("cache_read_tokens")),
+            )
+        }),
+        u.and_then(|v| {
+            u64_opt(
+                v.get("cache_creation_input_tokens")
+                    .or_else(|| v.get("cache_write_tokens")),
+            )
+        }),
         line_evidence("native", line, "message.usage"),
     )
 }
