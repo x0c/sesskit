@@ -2,9 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::jsonl;
 use rayon::prelude::*;
 use serde_json::Value;
-use sesskit_stats::jsonl;
 
 use crate::envelope::ApiError;
 use crate::models::{
@@ -19,7 +19,7 @@ use crate::timeutil::format_message_time;
 
 pub struct ClaudeParser;
 
-pub(crate) fn projects_root(home: &Path) -> PathBuf {
+pub fn projects_root(home: &Path) -> PathBuf {
     env_dir("CLAUDE_CONFIG_DIR")
         .unwrap_or_else(|| home.join(".claude"))
         .join("projects")
@@ -336,9 +336,7 @@ fn parse_session_file_raw(
         .take(60)
         .collect();
     let loop_count = if count_loops {
-        sesskit_stats::loops::claude_from_bytes(&bytes)
-            .ok()
-            .flatten()
+        crate::loops::claude_from_bytes(&bytes).ok().flatten()
     } else {
         None
     };

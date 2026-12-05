@@ -5,9 +5,9 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
+use crate::jsonl;
 use serde::Serialize;
 use serde_json::Value;
-use sesskit_stats::jsonl;
 
 use crate::{ApiError, EXIT_ERROR};
 
@@ -119,7 +119,7 @@ fn file_relations(runtime: &str, path: &Path) -> Result<Vec<Relation>, ApiError>
                 }
             }
             "claude" if !has_agent_call && entry_type == Some("assistant") => {
-                let row = sesskit_stats::projection::listing_value(&line, "claude_relations");
+                let row = crate::projection::listing_value(&line, "claude_relations");
                 has_agent_call = row
                     .and_then(|entry| {
                         Some(

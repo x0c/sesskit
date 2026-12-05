@@ -45,7 +45,7 @@ fn json(
         _ => return Ok(None),
     };
     Ok(match detail {
-        Detail::Conversation => sesskit_stats::projection::listing_value(bytes, profile),
+        Detail::Conversation => crate::projection::listing_value(bytes, profile),
         Detail::Transcript => serde_json::from_slice(bytes).ok(),
     })
 }

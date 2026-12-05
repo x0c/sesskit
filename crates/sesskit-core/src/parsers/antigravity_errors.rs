@@ -134,8 +134,8 @@ pub(crate) fn rows<'a>(path: &Path, bytes: &'a [u8]) -> impl Iterator<Item = Val
         .iter()
         .filter_map(|v| v["step_index"].as_i64())
         .collect();
-    let mut native = sesskit_stats::jsonl::lines(bytes, 0)
-        .filter_map(sesskit_stats::jsonl::parse)
+    let mut native = crate::jsonl::lines(bytes, 0)
+        .filter_map(crate::jsonl::parse)
         .peekable();
     std::iter::from_fn(move || loop {
         let Some(item) = native.peek() else {

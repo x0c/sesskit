@@ -7,14 +7,12 @@ pub mod aggregate;
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
-pub mod jsonl;
-pub mod loops;
+pub mod ledger;
 pub mod opencode;
-pub mod opencode_list;
 pub mod pi;
-pub mod projection;
 pub mod session;
 pub mod usage;
+pub mod usage_report;
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -22,14 +20,8 @@ use std::time::SystemTime;
 use rayon::prelude::*;
 
 pub use session::{Runtime, SessionStats, Window};
-
-/// User home directory (`HOME`, else `USERPROFILE` on Windows).
-pub fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
-        .map(PathBuf::from)
-}
+pub use sesskit_core::paths::home_dir;
+pub use sesskit_core::{jsonl, loops, opencode_list, projection};
 
 fn mtime(path: &Path) -> Option<f64> {
     let m = std::fs::metadata(path).ok()?.modified().ok()?;
@@ -66,35 +58,21 @@ pub struct Sources {
     pub antigravity: Vec<PathBuf>,
 }
 
-fn env_dir(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-}
-
 /// History files modified inside the window (directory listing + mtime only).
-/// Roots and overrides: `docs/NATIVE_STATS_ENGINE_DESIGN.md` §6.
+/// Roots and overrides are delegated to `sesskit-core` parsers.
 pub fn discover(home: &Path, window: &Window) -> Sources {
     let mut s = Sources::default();
     // Claude: top-level session files only (subagent transcripts live deeper).
-    let projects = env_dir("CLAUDE_CONFIG_DIR")
-        .unwrap_or_else(|| home.join(".claude"))
-        .join("projects");
+    let projects = sesskit_core::parsers::claude::projects_root(home);
     jsonl_files(&projects, 1, window.start, &mut s.claude);
     s.claude
         .retain(|p| p.parent().and_then(Path::parent) == Some(projects.as_path()));
-    let codex = env_dir("CODEX_HOME")
-        .unwrap_or_else(|| home.join(".codex"))
-        .join("sessions");
+    let codex = sesskit_core::parsers::codex::codex_home(home).join("sessions");
     jsonl_files(&codex, 4, window.start, &mut s.codex);
-    let pi = env_dir("PI_CODING_AGENT_SESSION_DIR").unwrap_or_else(|| {
-        env_dir("PI_CODING_AGENT_DIR")
-            .unwrap_or_else(|| home.join(".pi").join("agent"))
-            .join("sessions")
-    });
+    let pi = sesskit_core::parsers::pi::sessions_root(home);
     jsonl_files(&pi, 2, window.start, &mut s.pi);
-    s.opencode = opencode::db_paths(home);
-    s.antigravity = antigravity::discover(home, window.start);
+    s.opencode = sesskit_core::parsers::opencode::db_paths(home);
+    s.antigravity = sesskit_core::parsers::antigravity::discover(home, window.start);
     s
 }
 

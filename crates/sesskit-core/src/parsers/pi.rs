@@ -3,9 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::jsonl;
 use rayon::prelude::*;
 use serde_json::Value;
-use sesskit_stats::jsonl;
 
 use crate::activity::{Event, Kind, Record};
 use crate::envelope::ApiError;
@@ -21,7 +21,7 @@ use crate::timeutil::format_message_time;
 
 pub struct PiParser;
 
-pub(crate) fn sessions_root(home: &Path) -> PathBuf {
+pub fn sessions_root(home: &Path) -> PathBuf {
     env_dir("PI_CODING_AGENT_SESSION_DIR").unwrap_or_else(|| {
         env_dir("PI_CODING_AGENT_DIR")
             .unwrap_or_else(|| home.join(".pi").join("agent"))
@@ -107,7 +107,7 @@ fn parse_entries(bytes: &[u8]) -> Vec<Value> {
                 && matches!(jsonl::top_level(line, [b"message"])[0], Some(jsonl::Raw::Obj(m))
                     if jsonl::top_level(m, [b"role"])[0].and_then(jsonl::Raw::str) == Some("toolResult"));
             let profile = if tool_result { "pi_tool_result" } else { "pi_list" };
-            sesskit_stats::projection::listing_value(line, profile)
+            crate::projection::listing_value(line, profile)
         })
         .filter(Value::is_object)
         .collect()
@@ -207,7 +207,7 @@ pub(crate) fn visit_history(
                 } else {
                     "pi_list"
                 };
-                sesskit_stats::projection::listing_value(line, profile).filter(Value::is_object)
+                crate::projection::listing_value(line, profile).filter(Value::is_object)
             }
             HistoryDetail::Transcript { keep_output } => {
                 if !keep_output
@@ -215,7 +215,7 @@ pub(crate) fn visit_history(
                     && matches!(jsonl::top_level(line, [b"message"])[0], Some(jsonl::Raw::Obj(m))
                         if jsonl::top_level(m, [b"role"])[0].and_then(jsonl::Raw::str) == Some("toolResult"))
                 {
-                    sesskit_stats::projection::listing_value(line, "pi_tool_result")
+                    crate::projection::listing_value(line, "pi_tool_result")
                 } else {
                     jsonl::parse(line)
                 }

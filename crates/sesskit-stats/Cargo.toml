@@ -5,7 +5,7 @@ edition = "2021"
 license = "MIT"
 description = "Multi-core windowed activity and usage projection over local coding-agent histories (SessKit native engine)"
 repository = "https://github.com/x0c/sesskit"
-rust-version = "1.80"
+rust-version = "1.88"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -13,6 +13,7 @@ serde_json = { version = "1", features = ["raw_value", "arbitrary_precision"] }
 rayon = "1"
 memchr = "2"
 rusqlite = { version = "0.32", features = ["bundled"] }
+sesskit-core = { path = "../sesskit-core" }
 time = { version = "0.3", features = ["parsing", "formatting", "local-offset"] }
 
 [[bin]]

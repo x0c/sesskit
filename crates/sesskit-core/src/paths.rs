@@ -7,7 +7,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
-use crate::parsers::{claude, codex, cursor, kimi, pi};
+use crate::parsers::{antigravity, claude, codex, cursor, kimi, opencode, pi};
+
+/// User home directory (`HOME`, else `USERPROFILE` on Windows).
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
 
 /// Resolve symlinks when possible; fall back to an absolute path if the target does not exist yet.
 pub fn realpath_or_abs(path: &Path) -> PathBuf {
@@ -64,11 +72,7 @@ pub(crate) fn assert_safe_output<P: AsRef<Path>>(
             .into_iter()
             .map(|p| p.join("sessions")),
     );
-    roots.extend(
-        sesskit_stats::antigravity::ROOT_NAMES
-            .iter()
-            .map(|p| home.join(p)),
-    );
+    roots.extend(antigravity::ROOT_NAMES.iter().map(|p| home.join(p)));
     let parent = output_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -85,7 +89,7 @@ pub(crate) fn assert_safe_output<P: AsRef<Path>>(
             output_path.display()
         ));
     }
-    let databases = sesskit_stats::opencode::db_paths(home);
+    let databases = opencode::db_paths(home);
     let mut protected = Vec::new();
     for path in databases {
         for db in [realpath_or_abs(&path), path] {

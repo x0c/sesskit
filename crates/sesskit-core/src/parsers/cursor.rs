@@ -18,7 +18,7 @@ use crate::timeutil::format_message_time;
 
 pub struct CursorParser;
 
-pub(crate) fn chats_root(home: &Path) -> PathBuf {
+pub fn chats_root(home: &Path) -> PathBuf {
     env_dir("CURSOR_CHATS_DIR").unwrap_or_else(|| home.join(".cursor").join("chats"))
 }
 
@@ -275,7 +275,7 @@ fn load_store(path: &Path) -> Result<Vec<ConversationMessage>, String> {
         {
             continue;
         }
-        let Some(obj) = sesskit_stats::projection::listing_value(bytes, "cursor_text") else {
+        let Some(obj) = crate::projection::listing_value(bytes, "cursor_text") else {
             continue;
         };
         for role in ["user", "assistant"] {
@@ -387,9 +387,7 @@ impl RuntimeParser for CursorParser {
                     .par_iter()
                     .map(|&idx| {
                         let (_, path) = history_paths(Path::new(&entries[idx].0.path));
-                        let count = sesskit_stats::loops::cursor_from_store(&path)
-                            .ok()
-                            .flatten();
+                        let count = crate::loops::cursor_from_store(&path).ok().flatten();
                         (idx, count)
                     })
                     .collect();
@@ -447,9 +445,7 @@ impl RuntimeParser for CursorParser {
         }
         if loop_count {
             let (_, store) = history_paths(Path::new(&first.path));
-            first.loop_count = sesskit_stats::loops::cursor_from_store(&store)
-                .ok()
-                .flatten();
+            first.loop_count = crate::loops::cursor_from_store(&store).ok().flatten();
         }
         Some(first)
     }

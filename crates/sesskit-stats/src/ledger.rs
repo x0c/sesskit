@@ -9,9 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::Serialize;
-use sesskit_stats::{collect, Window};
+use sesskit_core::timeutil::format_message_time;
 
-use crate::timeutil::format_message_time;
+use crate::{collect, Window};
 
 pub const STATS_SCHEMA_ID: &str = "sesskit.stats/v1";
 pub const ACTIVE_GAP: f64 = 300.0;

@@ -746,7 +746,7 @@ where
         if !header_checked {
             header_checked = true;
             if row.kind.0.as_deref() != Some("session")
-                || row.id.0.as_deref().map_or(true, str::is_empty)
+                || row.id.0.as_deref().is_none_or(str::is_empty)
             {
                 return Ok(false);
             }
@@ -1180,7 +1180,7 @@ pub fn count_path(runtime: &str, path: &Path) -> CountResult {
             pi_from_reader(reader)
         }
         "antigravity" => {
-            if path.extension().map_or(true, |e| e != "jsonl") {
+            if path.extension().is_none_or(|e| e != "jsonl") {
                 return Ok(None);
             }
             let Some(reader) = open_line_reader(path) else {

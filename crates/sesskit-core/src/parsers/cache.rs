@@ -40,7 +40,7 @@ impl SessionMetaCache {
     }
 
     pub(crate) fn cache_path(home: &Path) -> PathBuf {
-        let dir = if sesskit_stats::home_dir().as_deref() == Some(home) {
+        let dir = if crate::paths::home_dir().as_deref() == Some(home) {
             env_dir("SESSKIT_CACHE_DIR")
                 .or_else(|| env_dir("XDG_CACHE_HOME").map(|p| p.join("sesskit")))
                 .unwrap_or_else(|| home.join(".cache").join("sesskit"))

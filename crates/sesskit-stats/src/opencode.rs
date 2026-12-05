@@ -1,68 +1,18 @@
 //! OpenCode: SQLite `opencode.db` (v1 `session`/`message`, v2 `session_v2`/`session_message`).
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rayon::prelude::*;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
+use sesskit_core::parsers::opencode::{connect_ro, inspect_schema};
 
 use crate::jsonl::{self, Raw};
 use crate::session::{cwd_exclusion, Builder, Runtime, SessionStats, Window};
 use crate::usage::{int_of, Counter, Normalized, Observation, Scope};
 
-/// `<data>/opencode/opencode.db` with `<data>` = `XDG_DATA_HOME` or
-/// `~/.local/share` on every OS, plus channel databases `opencode-<channel>.db`
-/// beside it. `OPENCODE_DB` names the file (relative to the data dir) or an
-/// absolute path; `:memory:` means no file. The legacy `OPENCODE_DATA_DIR`
-/// (comma separated directories) honored by the Python parser is kept.
-pub fn db_paths(home: &Path) -> Vec<PathBuf> {
-    let base = std::env::var("XDG_DATA_HOME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".local").join("share"));
-    let mut dirs = vec![base.join("opencode")];
-    if let Ok(v) = std::env::var("OPENCODE_DATA_DIR") {
-        dirs.extend(
-            v.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from),
-        );
-    }
-    let mut out: Vec<PathBuf> = Vec::new();
-    match std::env::var("OPENCODE_DB")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-    {
-        Some(v) if v == ":memory:" => {}
-        Some(v) => {
-            let p = PathBuf::from(&v);
-            out.push(if p.is_absolute() { p } else { dirs[0].join(p) });
-        }
-        None => {
-            for dir in &dirs {
-                let Ok(entries) = std::fs::read_dir(dir) else {
-                    continue;
-                };
-                for e in entries.flatten() {
-                    let name = e.file_name();
-                    let name = name.to_string_lossy();
-                    if name == "opencode.db"
-                        || (name.starts_with("opencode-") && name.ends_with(".db"))
-                    {
-                        out.push(e.path());
-                    }
-                }
-            }
-        }
-    }
-    out.retain(|p| p.is_file());
-    out.sort();
-    out.dedup();
-    out
-}
+pub use sesskit_core::parsers::opencode::db_paths;
 
 /// `collect_opencode_observations` for one message row, reading only the
 /// top-level fields it needs (`tokens`, `cost`, `modelID`, `model.id`, ids).
@@ -180,14 +130,6 @@ fn observe(data: &str, row_id: &str, ts: Option<f64>, out: &mut Vec<Observation>
     });
 }
 
-fn table_set(conn: &Connection) -> rusqlite::Result<Vec<String>> {
-    let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type='table'")?;
-    let names = stmt
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(names)
-}
-
 /// Read only one session's usage, without scanning other histories.
 pub fn read_observations(db: &Path, id: &str) -> Result<Vec<Observation>, rusqlite::Error> {
     let conn = Connection::open_with_flags(
@@ -195,14 +137,14 @@ pub fn read_observations(db: &Path, id: &str) -> Result<Vec<Observation>, rusqli
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(std::time::Duration::from_millis(500))?;
-    let tables = table_set(&conn)?;
+    let schema = inspect_schema(&conn)?;
     let tx = conn.unchecked_transaction()?;
     let mut observations = Vec::new();
-    for (table, order) in [
-        ("message", "time_created,id"),
-        ("session_message", "seq,id"),
+    for (present, table, order) in [
+        (schema.has_v1_message, "message", "time_created,id"),
+        (schema.has_v2_message, "session_message", "seq,id"),
     ] {
-        if !tables.iter().any(|t| t == table) {
+        if !present {
             continue;
         }
         let mut stmt = tx.prepare(&format!(
@@ -230,23 +172,18 @@ pub fn read_observations(db: &Path, id: &str) -> Result<Vec<Observation>, rusqli
 
 /// All listed (top-level, unarchived) sessions updated inside the window.
 pub fn read(db: &Path, window: &Window) -> Vec<SessionStats> {
-    let Ok(conn) = Connection::open_with_flags(
-        db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) else {
+    let Ok(conn) = connect_ro(db) else {
         return Vec::new();
     };
-    let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
-    let Ok(tables) = table_set(&conn) else {
+    let Ok(schema) = inspect_schema(&conn) else {
         return Vec::new();
     };
-    let has = |t: &str| tables.iter().any(|n| n == t);
     let start_ms = (window.start * 1000.0) as i64;
     let tx = conn.unchecked_transaction().ok();
 
     // (session id, directory, is_v2)
     let mut sessions: Vec<(String, Option<String>, bool)> = Vec::new();
-    if has("session") {
+    if schema.has_v1_session {
         if let Ok(mut stmt) = conn.prepare(
             "SELECT id, directory FROM session WHERE parent_id IS NULL AND time_archived IS NULL AND time_updated >= ?1",
         ) {
@@ -256,8 +193,8 @@ pub fn read(db: &Path, window: &Window) -> Vec<SessionStats> {
             }
         }
     }
-    if has("session_v2") {
-        let sql = if has("session") {
+    if schema.has_v2_session {
+        let sql = if schema.has_v1_session {
             "SELECT id, directory FROM session_v2 s WHERE parent_id IS NULL AND time_archived IS NULL AND time_updated >= ?1 \
              AND NOT EXISTS (SELECT 1 FROM session old WHERE old.id = s.id)"
         } else {

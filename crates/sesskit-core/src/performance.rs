@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::jsonl;
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::Value;
-use sesskit_stats::jsonl;
 
 use crate::commands::resolve_ref_projected;
 use crate::envelope::ApiError;
@@ -211,7 +211,7 @@ fn extract_opencode_perf(path: &Path, session_id: &str) -> (usize, Vec<Performan
             _ => continue,
         };
         entries += 1;
-        let Some(data) = sesskit_stats::projection::listing_value(data, "opencode_timing") else {
+        let Some(data) = crate::projection::listing_value(data, "opencode_timing") else {
             continue;
         };
         let Some(t) = data.get("time").and_then(Value::as_object) else {

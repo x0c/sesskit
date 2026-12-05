@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use crate::jsonl;
 use rayon::prelude::*;
 use serde_json::Value;
-use sesskit_stats::jsonl;
 
 use crate::envelope::ApiError;
 use crate::models::{
@@ -23,7 +23,7 @@ use turn::TurnState;
 
 pub struct CodexParser;
 
-pub(crate) fn codex_home(home: &Path) -> PathBuf {
+pub fn codex_home(home: &Path) -> PathBuf {
     env_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex"))
 }
 
@@ -202,7 +202,7 @@ fn parse_session_file_raw(
     let mut event_time: Option<f64> = None;
 
     for (idx, line) in jsonl::lines(&bytes, 0).enumerate() {
-        let Some(entry) = sesskit_stats::projection::listing_value(line, "codex_list") else {
+        let Some(entry) = crate::projection::listing_value(line, "codex_list") else {
             continue;
         };
         if !entry.is_object() {
@@ -327,9 +327,7 @@ fn parse_session_file_raw(
         .take(60)
         .collect();
     let loop_count = if count_loops {
-        sesskit_stats::loops::codex_from_bytes(&bytes)
-            .ok()
-            .flatten()
+        crate::loops::codex_from_bytes(&bytes).ok().flatten()
     } else {
         None
     };
@@ -555,7 +553,7 @@ pub(crate) fn read_messages<T>(
         if line.is_empty() {
             continue;
         }
-        let Some(entry) = sesskit_stats::projection::listing_value(line, "codex_list") else {
+        let Some(entry) = crate::projection::listing_value(line, "codex_list") else {
             continue;
         };
         let Some(payload) = entry.get("payload").filter(|p| p.is_object()) else {

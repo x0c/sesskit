@@ -524,7 +524,7 @@ pub fn resolve_ref(session_ref: &str, opts: &ScanOptions) -> Result<SessionInfo,
     resolve_ref_projected(session_ref, opts, true)
 }
 
-pub(crate) fn resolve_ref_projected(
+pub fn resolve_ref_projected(
     session_ref: &str,
     opts: &ScanOptions,
     loop_count: bool,

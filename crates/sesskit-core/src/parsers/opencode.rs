@@ -1,7 +1,7 @@
 //! OpenCode parser (SQLite `opencode.db`: v1 `session`/`message`/`part` and v2 `session_v2`/`session_message`).
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
@@ -20,23 +20,101 @@ pub(crate) mod history;
 
 pub struct OpenCodeParser;
 
-pub(crate) fn connect_ro(path: &Path) -> Result<Connection, String> {
+/// `<data>/opencode/opencode.db` with `<data>` = `XDG_DATA_HOME` or
+/// `~/.local/share` on every OS, plus channel databases `opencode-<channel>.db`
+/// beside it. `OPENCODE_DB` names the file (relative to the data dir) or an
+/// absolute path; `:memory:` means no file. The legacy `OPENCODE_DATA_DIR`
+/// (comma separated directories) is also honored.
+pub fn db_paths(home: &Path) -> Vec<PathBuf> {
+    let base = std::env::var("XDG_DATA_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local").join("share"));
+    let mut dirs = vec![base.join("opencode")];
+    if let Ok(v) = std::env::var("OPENCODE_DATA_DIR") {
+        dirs.extend(
+            v.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+        );
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    match std::env::var("OPENCODE_DB")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    {
+        Some(v) if v == ":memory:" => {}
+        Some(v) => {
+            let p = PathBuf::from(&v);
+            out.push(if p.is_absolute() { p } else { dirs[0].join(p) });
+        }
+        None => {
+            for dir in &dirs {
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    continue;
+                };
+                for e in entries.flatten() {
+                    let name = e.file_name();
+                    let name = name.to_string_lossy();
+                    if name == "opencode.db"
+                        || (name.starts_with("opencode-") && name.ends_with(".db"))
+                    {
+                        out.push(e.path());
+                    }
+                }
+            }
+        }
+    }
+    out.retain(|p| p.is_file());
+    out.sort();
+    out.dedup();
+    out
+}
+
+pub fn connect_ro(path: &Path) -> Result<Connection, String> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| e.to_string())?;
-    let _ = conn.busy_timeout(Duration::from_millis(250));
+    let _ = conn.busy_timeout(Duration::from_millis(500));
     Ok(conn)
 }
 
-pub(crate) fn table_exists(conn: &Connection, name: &str) -> bool {
+pub fn table_exists(conn: &Connection, name: &str) -> bool {
     conn.query_row(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1",
         [name],
         |_| Ok(()),
     )
     .is_ok()
+}
+
+/// Detected OpenCode SQLite table layout across v1 (`session`/`message`) and v2 (`session_v2`/`session_message`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OpenCodeSchema {
+    pub has_v1_session: bool,
+    pub has_v2_session: bool,
+    pub has_v1_message: bool,
+    pub has_v2_message: bool,
+}
+
+pub fn inspect_schema(conn: &Connection) -> rusqlite::Result<OpenCodeSchema> {
+    let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type='table'")?;
+    let mut schema = OpenCodeSchema::default();
+    let names = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    for name in names.flatten() {
+        match name.as_str() {
+            "session" => schema.has_v1_session = true,
+            "session_v2" => schema.has_v2_session = true,
+            "message" => schema.has_v1_message = true,
+            "session_message" => schema.has_v2_message = true,
+            _ => {}
+        }
+    }
+    Ok(schema)
 }
 
 pub(crate) fn error_text_from_value(val: &Value) -> Option<String> {
@@ -271,8 +349,7 @@ fn scan_v2_db(
                     event_time = Some(event_time.map_or(ts, |c| c.max(ts)));
                 }
             }
-            let Some(data) = sesskit_stats::projection::listing_value(raw_data, "opencode_list")
-            else {
+            let Some(data) = crate::projection::listing_value(raw_data, "opencode_list") else {
                 continue;
             };
             let pos = idx as isize;
@@ -296,8 +373,7 @@ fn scan_v2_db(
                 }
             } else if role == "assistant" || row_type == "assistant" {
                 idle_failed = false;
-                loop_count +=
-                    u64::from(sesskit_stats::opencode_list::is_valid_assistant_loop(&data));
+                loop_count += u64::from(crate::opencode_list::is_valid_assistant_loop(&data));
                 let text = extract_v2_text(&data);
                 let err_txt = error_text_from_value(&data);
                 let finish = data
@@ -314,7 +390,7 @@ fn scan_v2_db(
                 }
                 last_role = Some("assistant");
                 last_finish = finish;
-                last_had_error = sesskit_stats::opencode_list::json_truthy(data.get("error"));
+                last_had_error = crate::opencode_list::json_truthy(data.get("error"));
             }
         }
 
@@ -692,7 +768,7 @@ impl RuntimeParser for OpenCodeParser {
     }
 
     fn scan_sessions(&self, opts: &ScanOptions) -> Result<Vec<SessionInfo>, String> {
-        let dbs = sesskit_stats::opencode::db_paths(&opts.home);
+        let dbs = crate::parsers::opencode::db_paths(&opts.home);
         let mut by_id: HashMap<String, SessionInfo> = HashMap::new();
         for db in dbs {
             let Ok(conn) = connect_ro(&db) else {
@@ -716,7 +792,7 @@ impl RuntimeParser for OpenCodeParser {
     }
 
     fn find_exact(&self, id: &str, opts: &ScanOptions) -> Option<SessionInfo> {
-        for db in sesskit_stats::opencode::db_paths(&opts.home) {
+        for db in crate::parsers::opencode::db_paths(&opts.home) {
             let Ok(conn) = connect_ro(&db) else {
                 continue;
             };

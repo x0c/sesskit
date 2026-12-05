@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use crate::jsonl;
 use rayon::prelude::*;
 use serde_json::Value;
-use sesskit_stats::jsonl;
 
 use crate::envelope::ApiError;
 use crate::models::{

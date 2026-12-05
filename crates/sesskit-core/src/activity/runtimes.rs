@@ -6,9 +6,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 
+use crate::jsonl;
 use rusqlite::{types::ValueRef, Connection};
 use serde_json::Value;
-use sesskit_stats::jsonl;
 
 use super::{
     classify_error_kind, finish_snapshot, label, line_evidence, read_committed_jsonl, unreadable,

@@ -3,9 +3,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::jsonl;
 use serde::Serialize;
 use serde_json::Value;
-use sesskit_stats::jsonl;
 
 use crate::activity::{Event, Kind};
 use crate::commands::resolve_ref;
@@ -406,7 +406,7 @@ fn append_codex_events(bytes: &[u8], sink: &mut Sink, mut turn: Option<&mut Turn
         let parsed = if sink.keep_output {
             jsonl::parse(line)
         } else {
-            sesskit_stats::projection::listing_value(line, "codex_summary")
+            crate::projection::listing_value(line, "codex_summary")
         };
         if let Some(entry) = parsed {
             emit_codex_row(&entry, sink, turn.as_deref_mut());

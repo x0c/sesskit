@@ -183,7 +183,7 @@ fn string_end(line: &[u8], i: usize) -> Option<usize> {
         while run > start && line[run - 1] == b'\\' {
             run -= 1;
         }
-        if (at - run) % 2 == 0 {
+        if (at - run).is_multiple_of(2) {
             return Some(at + 1);
         }
         remaining = at + 1;

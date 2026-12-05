@@ -5,13 +5,13 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
-use sesskit_stats::usage::{self, Counter, Normalized, Observation, Record, Scope, Standing};
-use sesskit_stats::{antigravity, claude, codex, opencode, pi};
+use sesskit_core::commands::resolve_ref_projected;
+use sesskit_core::envelope::{ApiError, EXIT_ERROR};
+use sesskit_core::models::SessionInfo;
+use sesskit_core::parsers::ScanOptions;
 
-use crate::commands::resolve_ref_projected;
-use crate::envelope::{ApiError, EXIT_ERROR};
-use crate::models::SessionInfo;
-use crate::parsers::ScanOptions;
+use crate::usage::{self, Counter, Normalized, Observation, Record, Scope, Standing};
+use crate::{antigravity, claude, codex, opencode, pi};
 
 pub const USAGE_SCHEMA_ID: &str = "sesskit.usage/v1";
 
