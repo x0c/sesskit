@@ -2,6 +2,7 @@
 
 pub mod antigravity;
 pub(crate) mod antigravity_errors;
+pub(crate) mod cache;
 pub mod claude;
 pub mod codex;
 pub mod cursor;

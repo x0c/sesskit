@@ -12,7 +12,8 @@ use crate::models::{
     clip_chars, display_cwd, effective_session_time, ConversationMessage, SessionInfo,
     EXCERPT_LIMIT, STATUS_NONE, STATUS_PENDING,
 };
-use crate::parsers::{cwd_exists, env_dir, file_mtime_and_size, RuntimeParser, ScanOptions};
+use crate::parsers::cache::{finalize_session, fnv1a_bytes, CacheWrite, SessionMetaCache};
+use crate::parsers::{env_dir, file_mtime_and_size, RuntimeParser, ScanOptions};
 use crate::timeutil::format_message_time;
 
 pub struct CursorParser;
@@ -108,7 +109,33 @@ pub(crate) fn prompt_history(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-fn parse_chat(dir: &Path, opts: &ScanOptions) -> Option<SessionInfo> {
+fn chat_stamp(dir: &Path) -> Option<(i64, i64)> {
+    let (meta_mtime, meta_size) = file_mtime_and_size(&dir.join("meta.json"))?;
+    let (store_mtime, store_size) = file_mtime_and_size(&dir.join("store.db")).unwrap_or((0.0, 0));
+    let (prompt_mtime, prompt_size) =
+        file_mtime_and_size(&dir.join("prompt_history.json")).unwrap_or((0.0, 0));
+    let stamp_a = fnv1a_bytes(&[
+        &meta_mtime.to_bits().to_le_bytes(),
+        &store_mtime.to_bits().to_le_bytes(),
+        &prompt_mtime.to_bits().to_le_bytes(),
+    ]);
+    let stamp_b = (meta_size
+        .saturating_add(store_size)
+        .saturating_add(prompt_size)) as i64;
+    Some((stamp_a, stamp_b))
+}
+
+/// Conversation-level stamp for `loop_count` reads against SQLite `store.db`.
+/// Unlike list-level `chat_stamp`, this includes `store.db-wal` so uncheckpointed
+/// WAL appends invalidate cached `loop_count` values.
+fn chat_loop_stamp(dir: &Path, base_a: i64, base_b: i64) -> (i64, i64) {
+    let (wal_mtime, wal_size) = file_mtime_and_size(&dir.join("store.db-wal")).unwrap_or((0.0, 0));
+    let stamp_a = fnv1a_bytes(&[&base_a.to_le_bytes(), &wal_mtime.to_bits().to_le_bytes()]);
+    let stamp_b = (base_b as u64).saturating_add(wal_size) as i64;
+    (stamp_a, stamp_b)
+}
+
+fn parse_chat_raw(dir: &Path, home: &Path) -> Option<SessionInfo> {
     let meta = read_meta_json_file(dir)?;
     if meta["hasConversation"].as_bool() == Some(false)
         || meta["isSubagent"].as_bool() == Some(true)
@@ -117,9 +144,6 @@ fn parse_chat(dir: &Path, opts: &ScanOptions) -> Option<SessionInfo> {
     }
     let id = dir.file_name()?.to_str()?.to_owned();
     let cwd = meta["cwd"].as_str().unwrap_or("").trim().to_owned();
-    if !opts.include_missing_cwd && !cwd_exists(&cwd) {
-        return None;
-    }
     let prompts = prompt_history(dir);
     let first = prompts.last().map(String::as_str).unwrap_or("");
     let last = prompts.first().map(String::as_str).unwrap_or("");
@@ -164,7 +188,7 @@ fn parse_chat(dir: &Path, opts: &ScanOptions) -> Option<SessionInfo> {
         source: "cursor".into(),
         short_id: id.chars().take(8).collect(),
         id,
-        cwd_display: display_cwd(&cwd, &opts.home),
+        cwd_display: display_cwd(&cwd, home),
         cwd,
         mtime,
         display_time: format_message_time(mtime),
@@ -193,6 +217,10 @@ fn parse_chat(dir: &Path, opts: &ScanOptions) -> Option<SessionInfo> {
         path: path.to_string_lossy().into_owned(),
         loop_count: None,
     })
+}
+
+fn parse_chat(dir: &Path, opts: &ScanOptions) -> Option<SessionInfo> {
+    parse_chat_raw(dir, &opts.home).and_then(|info| finalize_session(info, opts, None))
 }
 
 fn load_store(path: &Path) -> Result<Vec<ConversationMessage>, String> {
@@ -238,32 +266,113 @@ impl RuntimeParser for CursorParser {
         loop_count: bool,
     ) -> Result<Vec<SessionInfo>, String> {
         let root = chats_root(&opts.home);
-        let mut sessions = Vec::new();
+        let mut cache = SessionMetaCache::open(&opts.home);
+        let mut pending_meta_writes: Vec<CacheWrite> = Vec::new();
+        let mut pending_loop_writes: Vec<CacheWrite> = Vec::new();
+        // Track (session, dir_key, loop_stamp_a, loop_stamp_b, needs_loop_count)
+        let mut entries: Vec<(SessionInfo, String, i64, i64, bool)> = Vec::new();
         if let Ok(workspaces) = std::fs::read_dir(root) {
             for workspace in workspaces.flatten() {
                 if !workspace.file_type().is_ok_and(|t| t.is_dir()) {
                     continue;
                 }
                 if let Ok(chats) = std::fs::read_dir(workspace.path()) {
-                    sessions.extend(
-                        chats
-                            .flatten()
-                            .filter_map(|chat| parse_chat(&chat.path(), opts)),
-                    );
+                    for chat in chats.flatten() {
+                        let dir = chat.path();
+                        let Some((stamp_a, stamp_b)) = chat_stamp(&dir) else {
+                            continue;
+                        };
+                        let (loop_a, loop_b) = if loop_count {
+                            chat_loop_stamp(&dir, stamp_a, stamp_b)
+                        } else {
+                            (stamp_a, stamp_b)
+                        };
+                        let key = dir.to_string_lossy().into_owned();
+                        if loop_count {
+                            if let Some(cached) = cache
+                                .as_ref()
+                                .and_then(|c| c.get("cursor", &key, loop_a, loop_b, true))
+                            {
+                                if let Some(info) =
+                                    cached.and_then(|info| finalize_session(info, opts, None))
+                                {
+                                    entries.push((info, key, loop_a, loop_b, false));
+                                }
+                                continue;
+                            }
+                        }
+                        if let Some(cached) = cache
+                            .as_ref()
+                            .and_then(|c| c.get("cursor", &key, stamp_a, stamp_b, false))
+                        {
+                            if let Some(info) =
+                                cached.and_then(|info| finalize_session(info, opts, None))
+                            {
+                                entries.push((info, key, loop_a, loop_b, loop_count));
+                            }
+                            continue;
+                        }
+                        let raw = parse_chat_raw(&dir, &opts.home);
+                        if cache.is_some() {
+                            let payload = raw
+                                .as_ref()
+                                .and_then(|info| serde_json::to_string(info).ok());
+                            pending_meta_writes.push(CacheWrite {
+                                key: key.clone(),
+                                stamp_a,
+                                stamp_b,
+                                is_empty: raw.is_none(),
+                                payload,
+                            });
+                        }
+                        if let Some(info) = raw.and_then(|info| finalize_session(info, opts, None))
+                        {
+                            entries.push((info, key, loop_a, loop_b, loop_count));
+                        }
+                    }
                 }
             }
         }
-        sessions.sort_by(|a, b| b.mtime.total_cmp(&a.mtime));
-        sessions.truncate(opts.limit);
+        entries.sort_by(|a, b| b.0.mtime.total_cmp(&a.0.mtime));
+        entries.truncate(opts.limit);
         if loop_count {
-            sessions.par_iter_mut().for_each(|session| {
-                let (_, path) = history_paths(Path::new(&session.path));
-                session.loop_count = sesskit_stats::loops::cursor_from_store(&path)
-                    .ok()
-                    .flatten();
-            });
+            let workers = rayon::current_num_threads().clamp(1, 4);
+            let need_indices: Vec<usize> = entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| e.4.then_some(i))
+                .collect();
+            for chunk in need_indices.chunks(workers) {
+                let computed: Vec<(usize, Option<u64>)> = chunk
+                    .par_iter()
+                    .map(|&idx| {
+                        let (_, path) = history_paths(Path::new(&entries[idx].0.path));
+                        let count = sesskit_stats::loops::cursor_from_store(&path)
+                            .ok()
+                            .flatten();
+                        (idx, count)
+                    })
+                    .collect();
+                for (idx, count) in computed {
+                    entries[idx].0.loop_count = count;
+                    if cache.is_some() {
+                        let payload = serde_json::to_string(&entries[idx].0).ok();
+                        pending_loop_writes.push(CacheWrite {
+                            key: entries[idx].1.clone(),
+                            stamp_a: entries[idx].2,
+                            stamp_b: entries[idx].3,
+                            is_empty: false,
+                            payload,
+                        });
+                    }
+                }
+            }
         }
-        Ok(sessions)
+        if let Some(cache) = cache.as_mut() {
+            cache.put_batch("cursor", false, &pending_meta_writes);
+            cache.put_batch("cursor", true, &pending_loop_writes);
+        }
+        Ok(entries.into_iter().map(|e| e.0).collect())
     }
 
     fn find_exact(&self, id: &str, opts: &ScanOptions) -> Option<SessionInfo> {

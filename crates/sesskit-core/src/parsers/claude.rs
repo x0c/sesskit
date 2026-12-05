@@ -11,8 +11,9 @@ use crate::models::{
     clip_chars, display_cwd, effective_session_time, ConversationMessage, SessionInfo,
     EXCERPT_LIMIT, STATUS_ABORTED, STATUS_DONE, STATUS_NONE, STATUS_PENDING,
 };
+use crate::parsers::cache::{finalize_session, CacheWrite, SessionMetaCache};
 use crate::parsers::{
-    collect_jsonl_files, cwd_exists, env_dir, parse_json_timestamp, RuntimeParser, ScanOptions,
+    collect_jsonl_files, env_dir, parse_json_timestamp, RuntimeParser, ScanOptions,
 };
 use crate::timeutil::format_message_time;
 
@@ -143,11 +144,11 @@ pub(crate) fn system_error_text(entry: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-fn parse_session_file(
+fn parse_session_file_raw(
     path: &Path,
     file_mtime: f64,
     size_bytes: u64,
-    opts: &ScanOptions,
+    home: &Path,
     count_loops: bool,
 ) -> Option<SessionInfo> {
     let bytes = std::fs::read(path).ok()?;
@@ -292,9 +293,6 @@ fn parse_session_file(
     if first_user.is_empty() {
         return None;
     }
-    if !opts.include_missing_cwd && !cwd_exists(&cwd) {
-        return None;
-    }
 
     let id = session_id.unwrap_or_else(|| {
         path.file_stem()
@@ -349,7 +347,7 @@ fn parse_session_file(
         source: "claude".to_string(),
         id,
         short_id,
-        cwd_display: display_cwd(&cwd, &opts.home),
+        cwd_display: display_cwd(&cwd, home),
         cwd,
         mtime,
         display_time: format_message_time(mtime),
@@ -370,6 +368,17 @@ fn parse_session_file(
         path: path.to_string_lossy().to_string(),
         loop_count,
     })
+}
+
+fn parse_session_file(
+    path: &Path,
+    file_mtime: f64,
+    size_bytes: u64,
+    opts: &ScanOptions,
+    count_loops: bool,
+) -> Option<SessionInfo> {
+    parse_session_file_raw(path, file_mtime, size_bytes, &opts.home, count_loops)
+        .and_then(|info| finalize_session(info, opts, None))
 }
 
 impl RuntimeParser for ClaudeParser {
@@ -396,12 +405,59 @@ impl RuntimeParser for ClaudeParser {
         let scan_cap = opts.limit.saturating_mul(4).max(40);
         let candidates = &files[..files.len().min(scan_cap)];
 
-        let mut sessions: Vec<SessionInfo> = candidates
-            .par_iter()
-            .filter_map(|(path, mtime, size)| {
-                parse_session_file(path, *mtime, *size, opts, loop_count)
-            })
-            .collect();
+        let mut cache = SessionMetaCache::open(&opts.home);
+        let mut pending_writes: Vec<CacheWrite> = Vec::new();
+        let mut sessions = Vec::new();
+        let mut misses: Vec<&(PathBuf, f64, u64)> = Vec::new();
+        for entry in candidates {
+            if let Some(cached) = cache.as_ref().and_then(|c| {
+                entry.0.to_str().and_then(|key| {
+                    c.get(
+                        "claude",
+                        key,
+                        entry.1.to_bits() as i64,
+                        entry.2 as i64,
+                        loop_count,
+                    )
+                })
+            }) {
+                if let Some(info) = cached.and_then(|info| finalize_session(info, opts, None)) {
+                    sessions.push(info);
+                }
+            } else {
+                misses.push(entry);
+            }
+        }
+        let workers = rayon::current_num_threads().clamp(1, 4);
+        for chunk in misses.chunks(workers) {
+            let parsed: Vec<_> = chunk
+                .par_iter()
+                .map(|(path, mtime, size)| {
+                    let raw = parse_session_file_raw(path, *mtime, *size, &opts.home, loop_count);
+                    (path, *mtime, *size, raw)
+                })
+                .collect();
+            for (path, mtime, size, raw) in parsed {
+                if cache.is_some() {
+                    let payload = raw
+                        .as_ref()
+                        .and_then(|info| serde_json::to_string(info).ok());
+                    pending_writes.push(CacheWrite {
+                        key: path.to_string_lossy().to_string(),
+                        stamp_a: mtime.to_bits() as i64,
+                        stamp_b: size as i64,
+                        is_empty: raw.is_none(),
+                        payload,
+                    });
+                }
+                if let Some(info) = raw.and_then(|info| finalize_session(info, opts, None)) {
+                    sessions.push(info);
+                }
+            }
+        }
+        if let Some(cache) = cache.as_mut() {
+            cache.put_batch("claude", loop_count, &pending_writes);
+        }
 
         sessions.sort_by(|a, b| b.mtime.total_cmp(&a.mtime));
         sessions.truncate(opts.limit);

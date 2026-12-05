@@ -11,7 +11,7 @@ SessKit 通过 JSON 命令行读取本地历史。可以试用独立的 [**Rust 
 ## 用 SessKit 构建工具
 
 - 将本地对话送入自己的搜索索引或知识库。
-- 不解析运行时原始文件，直接读取原生用量与历史结局。
+- 不解析运行时原始文件，直接读取原生用量与历史结果。
 - 在自己的会话客户端中消费增量事件。
 
 从[接入指南和三个可运行示例](docs/INTEGRATION_GUIDE.md)开始。
@@ -19,7 +19,7 @@ SessKit 通过 JSON 命令行读取本地历史。可以试用独立的 [**Rust 
 
 ## 消息流
 
-三方程序可通过 `open_message_stream(session)` 或 `sesskit stream` 持续显示消息更新。
+第三方程序可通过 `open_message_stream(session)` 或 `sesskit stream` 持续显示消息更新。
 宿主提供原生事件流时可逐段显示；实时来源不可用时会自动回退到已落盘历史。
 [消息流接入指南](docs/MESSAGE_STREAMING_GUIDE.md)说明了 Python 接入、JSONL 协议及观察预算。
 v0.2.25 及后续版本已包含此能力。
@@ -43,8 +43,8 @@ python -m sesskit describe
 
 已有 pip 管理的安装可用 `sesskit upgrade --dry-run` 只检查最新版本，用
 `sesskit upgrade` 执行只升不降的升级并回读版本。无需调用 `gh`、手工查 tag、
-运行 `pip show` 或转换 `v` 前缀。由其他包管理器拥有（例如 Homebrew）的安装
-仍使用该管理器的升级路径。
+运行 `pip show` 或转换 `v` 前缀。由其他包管理器（例如 Homebrew）管理的安装，
+仍沿用其自身的升级方式。
 
 macOS 和 Linux 使用相同命令，无需 Git 或本地构建工具。
 尚无虚拟环境时，先运行 `python3 -m venv .venv && . .venv/bin/activate`。
@@ -67,7 +67,7 @@ sesskit describe
 sesskit verify --sample 30
 ```
 
-修改解析器或加载链路后，`sesskit verify` 是必跑的真实历史一致性检查。它会对照普通对话、v1 事件、typed 活动记录和受支持的增量读取结果，并输出各运行时的计数、结局、违反项与耗时，不输出内容或路径。扫描、加载、读取或探针失败都不能判为通过；没有样本时会明确标记为未验证，而不是通过；独立读取期间若历史仍在变化，则标记为未定，也不能算通过。Kimi 暂不支持 typed 活动记录和增量读取是预期能力边界，但仍会执行旧版对话与事件检查。这项检查只验证 SessKit 自身各视图是否一致，不是独立的语义正确性判定。检查失败或未验证时，命令会以非零状态结束。
+修改解析器或加载链路后，`sesskit verify` 是必跑的真实历史一致性检查。它会对照普通对话、v1 事件、typed 活动记录和受支持的增量读取结果，并输出各运行时的计数、结果、违规项与耗时，不输出内容或路径。扫描、加载、读取或探针失败都不能判为通过；没有样本时会明确标记为未验证，而不是通过；独立读取期间若历史仍在变化，则标记为未定，也不能算通过。Kimi 暂不支持 typed 活动记录和增量读取是预期能力边界，但仍会执行旧版对话与事件检查。这项检查只验证 SessKit 自身各视图是否一致，不是独立的语义正确性判定。检查失败或未验证时，命令会以非零状态结束。
 
 快照命令均输出同一套 JSON envelope：
 
@@ -142,11 +142,11 @@ Python 接口：`load_usage`、`summarize_usage`、`UsageSelection`、`load_perf
 |---|---|
 | 普通对话 | Python `load_session_conversation`，或 CLI `show` / `export` |
 | 在其他语言中读取兼容 JSON 事件 | CLI `share` + transcript v1 schema |
-| 丰富的证据、用量、结局或增量读取 | Python API，见[接入指南](docs/INTEGRATION_GUIDE.md) |
+| 丰富的证据、用量、结果或增量读取 | Python API，见[接入指南](docs/INTEGRATION_GUIDE.md) |
 
 Transcript v1 是兼容投影，不包含更丰富的 Python 模型中的所有字段。
 `sesskit search` 搜索标题和摘要，不搜索完整对话正文。
-导出内容可能包含秘密；分享或上传前请先检查。
+导出内容可能包含密钥或敏感信息；分享或上传前请先检查。
 
 ## 常见问题
 
@@ -185,7 +185,7 @@ Transcript v1 是兼容投影，不包含更丰富的 Python 模型中的所有�
 
 [反馈你的接入场景](https://github.com/x0c/sesskit/issues/new?template=integration.yml)：
 需要读取哪些运行时、希望得到什么输出、遇到了什么阻碍。不要提交凭据或完整私人对话；
-最小的合成或脱敏示例就能提供帮助。
+提供最小化的脱敏示例或合成示例即可。
 
 ## 许可证
 

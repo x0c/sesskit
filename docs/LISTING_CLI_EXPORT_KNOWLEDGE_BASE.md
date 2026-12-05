@@ -271,6 +271,15 @@ flow are documented in the message streaming guide.
 - After changing excerpt or title behavior: run `python3 -m pytest tests/test_excerpt_clip.py tests/test_claude_excerpt_backfill.py tests/test_ephemeral_workspace.py -q` and confirm handoff digests, backfill rules, and ephemeral drops still hold.
 - Note: command checks above use temp outputs only; never write validation outputs onto history paths, and remove temp verification files when finished.
 
+## §7.5 Immutable-history list metadata cache (2026-12-05)
+
+Historical session rollouts and SQLite records are append-only while active and immutable once finished (shared ruling: `~/.config/agentsync/docs/MAC_PERFORMANCE_GOVERNANCE_GUIDE.md`). `crates/sesskit-core/src/parsers/cache.rs` (`SessionMetaCache`) persists parsed raw `SessionInfo` rows in a single WAL SQLite database (`~/.cache/sesskit/session-list-v1.sqlite`, ~11 MB for 6,266 sessions) keyed by `(runtime, cache_key, count_loops)` and validated by deterministic `(stamp_a, stamp_b)` stamps:
+
+- **Covered runtimes**: `codex` & `pi` (`mtime_bits`, `size_bytes`), `cursor` (FNV-1a hash of `meta.json`/`store.db`/`prompt_history.json` mtimes + combined size; caches both metadata-only and `loop_count` passes), `opencode` (`scan_v1_db` and `scan_v2_db` keyed by `db#v1|v2#id` with `time_updated` + `(title, cwd)` hash, bypassing cache for sessions updated within the last 10s so active turns always read live SQLite), and `antigravity` (`mtime_bits`, `size_bytes` with batch `conversation_summaries.db` title overlay).
+- **Live-only overlays & isolation**: `finalize_session()` always applies live `--include-missing-cwd`, `display_time`, `cwd_display`, and external title indexes (`session_index.jsonl` / `conversation_summaries.db`) on cache hits. Empty/subagent files are negative-cached (`is_empty = 1`). `SESSKIT_CACHE=0|false` disables caching; custom `--home <dir>` isolates the DB to `<dir>/.cache/sesskit/session-list-v1.sqlite`.
+- **Bounded cold-scan concurrency**: `codex`, `cursor`, `pi`, and `antigravity` cap `rayon` batch width to `workers.clamp(1, 4)` to prevent multi-hundred-MB RSS spikes on cold scans.
+- **Measured `--limit 1024 --include-missing-cwd` (2026-12-05)**: `codex` 22.82s → **0.07s** (17.9 MB), `opencode` 13.43s → **0.07s** (19.5 MB), `cursor` 15.56s → **0.36s** (12.7 MB), `pi` 3.31s → **0.09s** (14.8 MB), `antigravity` 2.88s → **0.06s** (9.7 MB); all 7 runtimes combined **0.18s / 42.7 MB RSS**, with 0 field diffs against `SESSKIT_CACHE=0`.
+
 ## §8 Related docs
 
 - `docs/RUNTIME_PARSING_KNOWLEDGE_BASE.md`: covers native scan and load behavior behind list, search, show, export, and share; read together when changing scanner filters or excerpt inputs.

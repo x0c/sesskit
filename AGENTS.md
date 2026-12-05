@@ -12,7 +12,7 @@ Standalone Rust library (`crates/sesskit-core`) and native JSON CLI (`crates/ses
 - `docs/GITHUB_DISCOVERY.md`: About description, Topics, and README first-screen rules with need-query baselines; skipping it reuses session-manager search queries or misdescribes SessKit as a session manager.
 - `docs/INTEGRATION_GUIDE.md`: Host-independent adoption, fixed-release installation, runnable search/analysis/incremental recipes, verified capabilities, data limits, and public integration feedback.
 - `docs/CONTRACT.md`: session contract — envelope, schemas, load wiring, listing modes, write safety, status tags and abnormal endings, and verification.
-- `schemas/*.json` and `src/sesskit/schemas/*.json`: session/conversation/transcript, usage and historical-performance datasets and message-stream records; both copies stay identical.
+- `schemas/*.json`: session/conversation/transcript, usage and historical-performance datasets and message-stream records.
 - `docs/RUNTIME_PARSING_KNOWLEDGE_BASE.md`: Native history parsing for six runtimes: scan, plain-turn load, liveness, versioning, and per-runtime success versus abnormal signals.
 - `docs/UNIFIED_ABSTRACTION_KNOWLEDGE_BASE.md`: Unified abstraction over all runtimes: session and conversation models, transcript and typed activity events, outcomes, errors, tool results, evidence, and JSON Schemas.
 - `docs/ABSTRACTION_REDESIGN.md`: Cross-runtime abstraction, adapter/capability, turn/event/error design, invariants and migration status, plus delivered third-party message observation, automatic history degradation and remaining native-attachment boundaries, distinct from incremental accounting.
@@ -35,14 +35,14 @@ Standalone Rust library (`crates/sesskit-core`) and native JSON CLI (`crates/ses
 
 ## 领域地图（doc-init）
 
-<!-- 覆盖度复核基线：2026-09-29 · 源码指纹 扫描 78 文件 / Python 38 / 0 子模块 · 基线提交 137946f -->
+<!-- 覆盖度复核基线：2026-12-04 · Rust workspace cutover -->
 
 | 领域 | 入口锚点 |
 |------|---------|
-| Runtime session parsing | src/sesskit/parsers/ |
-| Unified abstraction layer | src/sesskit/models.py, src/sesskit/registry.py, src/sesskit/transcript.py, src/sesskit/activity.py |
-| Listing, CLI and export surface | src/sesskit/cli.py, src/sesskit/registry.py, schemas/ |
-| Distribution and versioning | pyproject.toml, Cargo.toml, scripts/build_release.py, schemas/ |
+| Runtime session parsing | crates/sesskit-core/src/parsers/ |
+| Unified abstraction layer | crates/sesskit-core/src/models.rs, crates/sesskit-core/src/commands.rs, crates/sesskit-core/src/transcript.rs, crates/sesskit-core/src/activity/ |
+| Listing, CLI and export surface | crates/sesskit-cli/src/, schemas/ |
+| Distribution and versioning | Cargo.toml, rust-toolchain.toml, .github/workflows/, schemas/ |
 
 ## 待补充知识库（doc-init backlog）
 

@@ -12,8 +12,9 @@ use crate::models::{
     clip_chars, display_cwd, effective_session_time, ConversationMessage, SessionInfo,
     EXCERPT_LIMIT,
 };
+use crate::parsers::cache::{finalize_session as finalize_cached, CacheWrite, SessionMetaCache};
 use crate::parsers::{
-    collect_jsonl_files, cwd_exists, env_dir, parse_json_timestamp, RuntimeParser, ScanOptions,
+    collect_jsonl_files, env_dir, parse_json_timestamp, RuntimeParser, ScanOptions,
 };
 use crate::timeutil::format_message_time;
 
@@ -181,12 +182,12 @@ pub(crate) fn task_complete_error_text(payload: &Value) -> Option<String> {
     None
 }
 
-fn parse_session_file(
+fn parse_session_file_raw(
     path: &Path,
     file_mtime: f64,
     size_bytes: u64,
     index: &HashMap<String, String>,
-    opts: &ScanOptions,
+    home: &Path,
     count_loops: bool,
 ) -> Option<SessionInfo> {
     let bytes = std::fs::read(path).ok()?;
@@ -303,9 +304,6 @@ fn parse_session_file(
     if first_user.is_empty() {
         return None;
     }
-    if !opts.include_missing_cwd && !cwd_exists(&cwd) {
-        return None;
-    }
 
     let id = session_id.or_else(|| extract_uuid_from_filename(path))?;
     let native_title = index.get(&id).cloned();
@@ -340,7 +338,7 @@ fn parse_session_file(
         source: "codex".to_string(),
         id,
         short_id,
-        cwd_display: display_cwd(&cwd, &opts.home),
+        cwd_display: display_cwd(&cwd, home),
         cwd,
         mtime,
         display_time: format_message_time(mtime),
@@ -363,6 +361,27 @@ fn parse_session_file(
     })
 }
 
+fn finalize_session(
+    info: SessionInfo,
+    index: &HashMap<String, String>,
+    opts: &ScanOptions,
+) -> Option<SessionInfo> {
+    let title = index.get(&info.id).cloned();
+    finalize_cached(info, opts, Some(title))
+}
+
+fn parse_session_file(
+    path: &Path,
+    file_mtime: f64,
+    size_bytes: u64,
+    index: &HashMap<String, String>,
+    opts: &ScanOptions,
+    count_loops: bool,
+) -> Option<SessionInfo> {
+    parse_session_file_raw(path, file_mtime, size_bytes, index, &opts.home, count_loops)
+        .and_then(|info| finalize_session(info, index, opts))
+}
+
 impl RuntimeParser for CodexParser {
     fn id(&self) -> &'static str {
         "codex"
@@ -383,24 +402,74 @@ impl RuntimeParser for CodexParser {
         collect_jsonl_files(&root, 4, &mut files);
         files.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
 
-        // Select via file freshness, as the released scanner did. Once the
-        // quota is filled, older files need not have their rollout decoded.
+        let mut cache = SessionMetaCache::open(&opts.home);
+        let mut pending_writes: Vec<CacheWrite> = Vec::new();
         let mut sessions = Vec::new();
-        let mut remaining = files.as_slice();
-        let workers = rayon::current_num_threads().max(1);
-        while sessions.len() < opts.limit && !remaining.is_empty() {
-            let batch_size = (opts.limit - sessions.len())
-                .min(workers.saturating_mul(4))
-                .max(1);
-            let (batch, rest) = remaining.split_at(batch_size.min(remaining.len()));
-            let found: Vec<_> = batch
-                .par_iter()
-                .map(|(path, mtime, size)| {
-                    parse_session_file(path, *mtime, *size, &index, opts, loop_count)
-                })
-                .collect();
-            sessions.extend(found.into_iter().flatten());
-            remaining = rest;
+        let workers = rayon::current_num_threads().clamp(1, 4);
+        let mut idx_pos = 0usize;
+        while sessions.len() < opts.limit && idx_pos < files.len() {
+            let mut misses: Vec<&(PathBuf, f64, u64)> = Vec::new();
+            let max_misses = (opts.limit - sessions.len()).min(workers).max(1);
+            while sessions.len() < opts.limit && idx_pos < files.len() && misses.len() < max_misses
+            {
+                let entry = &files[idx_pos];
+                idx_pos += 1;
+                if let Some(cached) = cache.as_ref().and_then(|c| {
+                    entry.0.to_str().and_then(|key| {
+                        c.get(
+                            "codex",
+                            key,
+                            entry.1.to_bits() as i64,
+                            entry.2 as i64,
+                            loop_count,
+                        )
+                    })
+                }) {
+                    if let Some(info) = cached.and_then(|info| finalize_session(info, &index, opts))
+                    {
+                        sessions.push(info);
+                    }
+                } else {
+                    misses.push(entry);
+                }
+            }
+            if !misses.is_empty() {
+                let parsed: Vec<_> = misses
+                    .par_iter()
+                    .map(|(path, mtime, size)| {
+                        let raw = parse_session_file_raw(
+                            path, *mtime, *size, &index, &opts.home, loop_count,
+                        );
+                        (path, *mtime, *size, raw)
+                    })
+                    .collect();
+                for (path, mtime, size, raw) in parsed {
+                    if cache.is_some() {
+                        let payload = raw
+                            .as_ref()
+                            .and_then(|info| serde_json::to_string(info).ok());
+                        pending_writes.push(CacheWrite {
+                            key: path.to_string_lossy().to_string(),
+                            stamp_a: mtime.to_bits() as i64,
+                            stamp_b: size as i64,
+                            is_empty: raw.is_none(),
+                            payload,
+                        });
+                    }
+                    if sessions.len() < opts.limit {
+                        if let Some(info) =
+                            raw.and_then(|info| finalize_session(info, &index, opts))
+                        {
+                            sessions.push(info);
+                        }
+                    }
+                }
+            }
+        }
+        if !pending_writes.is_empty() {
+            if let Some(cache) = cache.as_mut() {
+                cache.put_batch("codex", loop_count, &pending_writes);
+            }
         }
         sessions.sort_by(|a, b| b.mtime.total_cmp(&a.mtime));
         Ok(sessions)
@@ -530,5 +599,95 @@ fn codex_record(id: Option<&str>) -> crate::activity::Record<'_> {
         family: "codex_rollout_message",
         message_id: id,
         part_id: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn codex_cache_hits_invalidates_and_respects_cwd_and_title_overlay() {
+        let home =
+            std::env::temp_dir().join(format!("sesskit-codex-cache-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let existing_cwd = home.join("project");
+        let missing_cwd = home.join("deleted-project");
+        fs::create_dir_all(&existing_cwd).unwrap();
+        let sessions_dir = home.join(".codex/sessions/2026/12/05");
+        fs::create_dir_all(&sessions_dir).unwrap();
+
+        let sid1 = "11111111-1111-1111-1111-111111111111";
+        let sid2 = "22222222-2222-2222-2222-222222222222";
+        let f1 = sessions_dir.join(format!("rollout-2026-12-05T00-00-00-{sid1}.jsonl"));
+        let f2 = sessions_dir.join(format!("rollout-2026-12-05T00-00-01-{sid2}.jsonl"));
+
+        let line_meta_1 = serde_json::json!({
+            "type": "session_meta",
+            "timestamp": "2026-12-05T00:00:00Z",
+            "payload": {"id": sid1, "cwd": existing_cwd.to_string_lossy()}
+        });
+        let line_user_1 = serde_json::json!({
+            "type": "event_msg",
+            "timestamp": "2026-12-05T00:00:01Z",
+            "payload": {"type": "user_message", "message": "hello first"}
+        });
+        fs::write(&f1, format!("{line_meta_1}\n{line_user_1}\n")).unwrap();
+
+        let line_meta_2 = serde_json::json!({
+            "type": "session_meta",
+            "timestamp": "2026-12-05T00:00:02Z",
+            "payload": {"id": sid2, "cwd": missing_cwd.to_string_lossy()}
+        });
+        let line_user_2 = serde_json::json!({
+            "type": "event_msg",
+            "timestamp": "2026-12-05T00:00:03Z",
+            "payload": {"type": "user_message", "message": "missing cwd msg"}
+        });
+        fs::write(&f2, format!("{line_meta_2}\n{line_user_2}\n")).unwrap();
+
+        let parser = CodexParser;
+        let opts_strict = ScanOptions {
+            limit: 10,
+            include_missing_cwd: false,
+            home: home.clone(),
+        };
+        let first = parser.scan_projected(&opts_strict, false).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].id, sid1);
+        assert!(SessionMetaCache::cache_path(&home).exists());
+
+        // Warm cache with include_missing_cwd = true must return both sessions.
+        let opts_all = ScanOptions {
+            limit: 10,
+            include_missing_cwd: true,
+            home: home.clone(),
+        };
+        let all = parser.scan_projected(&opts_all, false).unwrap();
+        assert_eq!(all.len(), 2);
+
+        // Updating session_index.jsonl must overlay fresh native_title on cache hit.
+        let index_path = home.join(".codex/session_index.jsonl");
+        let index_line = serde_json::json!({"id": sid1, "thread_name": "Renamed Title"});
+        fs::write(&index_path, format!("{index_line}\n")).unwrap();
+        let titled = parser.scan_projected(&opts_strict, false).unwrap();
+        assert_eq!(titled[0].native_title.as_deref(), Some("Renamed Title"));
+        assert_eq!(titled[0].fallback_title, "Renamed Title");
+
+        // Appending a new user message must invalidate cache entry via size/mtime.
+        let line_user_1b = serde_json::json!({
+            "type": "event_msg",
+            "timestamp": "2026-12-05T00:05:00Z",
+            "payload": {"type": "user_message", "message": "updated last message"}
+        });
+        fs::write(
+            &f1,
+            format!("{line_meta_1}\n{line_user_1}\n{line_user_1b}\n"),
+        )
+        .unwrap();
+        let updated = parser.scan_projected(&opts_strict, false).unwrap();
+        assert_eq!(updated[0].last_user_msg, "updated last message");
+        let _ = fs::remove_dir_all(&home);
     }
 }

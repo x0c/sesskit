@@ -12,9 +12,8 @@ use crate::models::{
     clip_chars, display_cwd, effective_session_time, ConversationMessage, SessionInfo,
     EXCERPT_LIMIT, STATUS_ABORTED, STATUS_DONE, STATUS_NONE, STATUS_PENDING,
 };
-use crate::parsers::{
-    cwd_exists, file_mtime_and_size, parse_json_timestamp, RuntimeParser, ScanOptions,
-};
+use crate::parsers::cache::{finalize_session, CacheWrite, SessionMetaCache};
+use crate::parsers::{file_mtime_and_size, parse_json_timestamp, RuntimeParser, ScanOptions};
 use crate::timeutil::format_message_time;
 
 pub struct AntigravityParser;
@@ -125,11 +124,43 @@ pub(crate) fn extract_error_text(entry: &Value) -> Option<String> {
     None
 }
 
-fn parse_transcript(
+fn load_summary_titles(root: &Path) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let db = root.join("conversation_summaries.db");
+    if !db.is_file() {
+        return map;
+    }
+    let Ok(conn) = Connection::open_with_flags(
+        &db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return map;
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(250));
+    let Ok(mut stmt) = conn.prepare("SELECT conversation_id, title FROM conversation_summaries")
+    else {
+        return map;
+    };
+    if let Ok(rows) = stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+    }) {
+        for (cid, title_opt) in rows.flatten() {
+            if let Some(title) = title_opt
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                map.insert(cid, title);
+            }
+        }
+    }
+    map
+}
+
+fn parse_transcript_raw(
     path: &Path,
     file_mtime: f64,
     size_bytes: u64,
-    opts: &ScanOptions,
+    home: &Path,
     count_loops: bool,
 ) -> Option<SessionInfo> {
     let (cid, root_opt) = conv_id_and_root(path)?;
@@ -141,9 +172,6 @@ fn parse_transcript(
         (String::new(), false, None)
     };
     if is_subagent {
-        return None;
-    }
-    if !opts.include_missing_cwd && !cwd_exists(&cwd) {
         return None;
     }
 
@@ -247,7 +275,7 @@ fn parse_transcript(
         source: "antigravity".to_string(),
         id: cid,
         short_id,
-        cwd_display: display_cwd(&cwd, &opts.home),
+        cwd_display: display_cwd(&cwd, home),
         cwd,
         mtime,
         display_time: format_message_time(mtime),
@@ -294,10 +322,77 @@ impl RuntimeParser for AntigravityParser {
         let scan_cap = opts.limit.saturating_mul(4).max(40);
         let candidates = &files[..files.len().min(scan_cap)];
 
-        let mut sessions: Vec<SessionInfo> = candidates
-            .par_iter()
-            .filter_map(|(p, mtime, size)| parse_transcript(p, *mtime, *size, opts, loop_count))
-            .collect();
+        let mut titles_by_root: std::collections::HashMap<
+            PathBuf,
+            std::collections::HashMap<String, String>,
+        > = std::collections::HashMap::new();
+        let mut cache = SessionMetaCache::open(&opts.home);
+        let mut pending_writes: Vec<CacheWrite> = Vec::new();
+        let mut sessions: Vec<SessionInfo> = Vec::new();
+        let mut misses: Vec<&(PathBuf, f64, u64)> = Vec::new();
+
+        for entry in candidates {
+            if let Some(cached) = cache.as_ref().and_then(|c| {
+                entry.0.to_str().and_then(|key| {
+                    c.get(
+                        "antigravity",
+                        key,
+                        entry.1.to_bits() as i64,
+                        entry.2 as i64,
+                        loop_count,
+                    )
+                })
+            }) {
+                if let Some(info) = cached {
+                    let title_override =
+                        conv_id_and_root(&entry.0)
+                            .and_then(|(_, root)| root)
+                            .map(|root| {
+                                titles_by_root
+                                    .entry(root.clone())
+                                    .or_insert_with(|| load_summary_titles(&root))
+                                    .get(&info.id)
+                                    .cloned()
+                            });
+                    if let Some(done) = finalize_session(info, opts, title_override) {
+                        sessions.push(done);
+                    }
+                }
+            } else {
+                misses.push(entry);
+            }
+        }
+
+        let workers = rayon::current_num_threads().clamp(1, 4);
+        for chunk in misses.chunks(workers) {
+            let parsed: Vec<_> = chunk
+                .par_iter()
+                .map(|(p, mtime, size)| {
+                    let raw = parse_transcript_raw(p, *mtime, *size, &opts.home, loop_count);
+                    (p, *mtime, *size, raw)
+                })
+                .collect();
+            for (p, mtime, size, raw) in parsed {
+                if cache.is_some() {
+                    let payload = raw
+                        .as_ref()
+                        .and_then(|info| serde_json::to_string(info).ok());
+                    pending_writes.push(CacheWrite {
+                        key: p.to_string_lossy().to_string(),
+                        stamp_a: mtime.to_bits() as i64,
+                        stamp_b: size as i64,
+                        is_empty: raw.is_none(),
+                        payload,
+                    });
+                }
+                if let Some(done) = raw.and_then(|info| finalize_session(info, opts, None)) {
+                    sessions.push(done);
+                }
+            }
+        }
+        if let Some(cache) = cache.as_mut() {
+            cache.put_batch("antigravity", loop_count, &pending_writes);
+        }
 
         sessions.sort_by(|a, b| b.mtime.total_cmp(&a.mtime));
         sessions.truncate(opts.limit);

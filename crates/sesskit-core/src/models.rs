@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::timeutil::format_message_time;
 
@@ -111,7 +111,7 @@ pub fn effective_session_time(file_mtime: f64, event_time: Option<f64>) -> (f64,
 }
 
 /// Unified session metadata returned by every runtime parser.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub source: String,
     pub id: String,

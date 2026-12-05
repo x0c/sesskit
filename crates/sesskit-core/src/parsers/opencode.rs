@@ -12,6 +12,7 @@ use crate::models::{
     clip_chars, display_cwd, effective_session_time, ConversationMessage, SessionInfo,
     EXCERPT_LIMIT, STATUS_ABORTED, STATUS_DONE, STATUS_NONE, STATUS_PENDING,
 };
+use crate::parsers::cache::{finalize_session, fnv1a_bytes, CacheWrite, SessionMetaCache};
 use crate::parsers::{cwd_exists, RuntimeParser, ScanOptions};
 use crate::timeutil::format_message_time;
 
@@ -144,6 +145,7 @@ fn scan_v2_db(
         id: String,
         title: Option<String>,
         cwd: String,
+        time_updated_raw: i64,
         time_updated: f64,
     }
     let mut metas: Vec<MetaRow> = Vec::new();
@@ -152,17 +154,18 @@ fn scan_v2_db(
             let id: String = row.get(0)?;
             let title: Option<String> = row.get(1)?;
             let cwd: Option<String> = row.get(2)?;
-            let time_updated: i64 = row.get::<_, Option<i64>>(3)?.unwrap_or(0);
+            let time_updated_raw: i64 = row.get::<_, Option<i64>>(3)?.unwrap_or(0);
             Ok(MetaRow {
                 id,
                 title: title
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty()),
                 cwd: cwd.unwrap_or_default(),
-                time_updated: if time_updated > 1_000_000_000_000 {
-                    time_updated as f64 / 1000.0
+                time_updated_raw,
+                time_updated: if time_updated_raw > 1_000_000_000_000 {
+                    time_updated_raw as f64 / 1000.0
                 } else {
-                    time_updated as f64
+                    time_updated_raw as f64
                 },
             })
         })
@@ -185,8 +188,48 @@ fn scan_v2_db(
         )
         .map_err(|e| e.to_string())?;
 
+    let now_sec = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let mut cache = if exact.is_none() {
+        SessionMetaCache::open(&opts.home)
+    } else {
+        None
+    };
+    let mut pending_writes: Vec<CacheWrite> = Vec::new();
+    let db_prefix = db_path.to_string_lossy();
+
     let mut sessions = Vec::new();
     for meta in metas {
+        if exact.is_none() && sessions.len() >= opts.limit {
+            break;
+        }
+        let cacheable = exact.is_none() && (now_sec - meta.time_updated) >= 10.0;
+        let cache_key = if cacheable {
+            format!("{db_prefix}#v2#{}", meta.id)
+        } else {
+            String::new()
+        };
+        let stamp_b = if cacheable {
+            fnv1a_bytes(&[
+                meta.title.as_deref().unwrap_or("").as_bytes(),
+                meta.cwd.as_bytes(),
+            ])
+        } else {
+            0
+        };
+        if cacheable {
+            if let Some(cached) = cache
+                .as_ref()
+                .and_then(|c| c.get("opencode", &cache_key, meta.time_updated_raw, stamp_b, true))
+            {
+                if let Some(info) = cached.and_then(|info| finalize_session(info, opts, None)) {
+                    sessions.push(info);
+                }
+                continue;
+            }
+        }
         let mut first_user = String::new();
         let mut last_user = String::new();
         let mut last_agent = String::new();
@@ -276,6 +319,15 @@ fn scan_v2_db(
         }
 
         if first_user.is_empty() {
+            if cacheable && cache.is_some() {
+                pending_writes.push(CacheWrite {
+                    key: cache_key,
+                    stamp_a: meta.time_updated_raw,
+                    stamp_b,
+                    is_empty: true,
+                    payload: None,
+                });
+            }
             continue;
         }
 
@@ -319,7 +371,7 @@ fn scan_v2_db(
             .take(60)
             .collect();
 
-        sessions.push(SessionInfo {
+        let info = SessionInfo {
             source: "opencode".to_string(),
             id: meta.id,
             short_id,
@@ -343,7 +395,21 @@ fn scan_v2_db(
             last_msg_role,
             path: db_path.to_string_lossy().to_string(),
             loop_count: Some(loop_count),
-        });
+        };
+        if cacheable && cache.is_some() {
+            let payload = serde_json::to_string(&info).ok();
+            pending_writes.push(CacheWrite {
+                key: cache_key,
+                stamp_a: meta.time_updated_raw,
+                stamp_b,
+                is_empty: false,
+                payload,
+            });
+        }
+        sessions.push(info);
+    }
+    if let Some(cache) = cache.as_mut() {
+        cache.put_batch("opencode", true, &pending_writes);
     }
     Ok(sessions)
 }
@@ -391,7 +457,22 @@ fn scan_v1_db(
         None
     };
 
+    let now_sec = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let mut cache = if exact.is_none() {
+        SessionMetaCache::open(&opts.home)
+    } else {
+        None
+    };
+    let mut pending_writes: Vec<CacheWrite> = Vec::new();
+    let db_prefix = db_path.to_string_lossy();
+
     for (id, title_opt, cwd, updated_raw) in rows.flatten() {
+        if exact.is_none() && sessions.len() >= opts.limit {
+            break;
+        }
         if !opts.include_missing_cwd && !cwd_exists(&cwd) {
             continue;
         }
@@ -400,6 +481,31 @@ fn scan_v1_db(
         } else {
             updated_raw as f64
         };
+        let cacheable = exact.is_none() && (now_sec - updated) >= 10.0;
+        let cache_key = if cacheable {
+            format!("{db_prefix}#v1#{id}")
+        } else {
+            String::new()
+        };
+        let stamp_b = if cacheable {
+            fnv1a_bytes(&[
+                title_opt.as_deref().unwrap_or("").as_bytes(),
+                cwd.as_bytes(),
+            ])
+        } else {
+            0
+        };
+        if cacheable {
+            if let Some(cached) = cache
+                .as_ref()
+                .and_then(|c| c.get("opencode", &cache_key, updated_raw, stamp_b, true))
+            {
+                if let Some(info) = cached.and_then(|info| finalize_session(info, opts, None)) {
+                    sessions.push(info);
+                }
+                continue;
+            }
+        }
         let mut first_user = String::new();
         let mut last_user = String::new();
         let mut last_agent = String::new();
@@ -443,6 +549,9 @@ fn scan_v1_db(
                 if let Ok(prows) = ps.query_map([&mid], |r| r.get::<_, Option<String>>(0)) {
                     for pdata in prows.flatten().flatten() {
                         size_bytes += pdata.len() as u64;
+                        if !pdata.contains("\"text\"") {
+                            continue;
+                        }
                         if let Ok(part) = serde_json::from_str::<Value>(&pdata) {
                             if part.get("type").and_then(Value::as_str) == Some("text") {
                                 if let Some(t) = part.get("text").and_then(Value::as_str) {
@@ -489,6 +598,15 @@ fn scan_v1_db(
         }
 
         if first_user.is_empty() {
+            if cacheable && cache.is_some() {
+                pending_writes.push(CacheWrite {
+                    key: cache_key,
+                    stamp_a: updated_raw,
+                    stamp_b,
+                    is_empty: true,
+                    payload: None,
+                });
+            }
             continue;
         }
         let native_title = title_opt
@@ -525,7 +643,7 @@ fn scan_v1_db(
             .take(60)
             .collect();
 
-        sessions.push(SessionInfo {
+        let info = SessionInfo {
             source: "opencode".to_string(),
             id,
             short_id,
@@ -549,7 +667,21 @@ fn scan_v1_db(
             last_msg_role,
             path: db_path.to_string_lossy().to_string(),
             loop_count: Some(loop_count),
-        });
+        };
+        if cacheable && cache.is_some() {
+            let payload = serde_json::to_string(&info).ok();
+            pending_writes.push(CacheWrite {
+                key: cache_key,
+                stamp_a: updated_raw,
+                stamp_b,
+                is_empty: false,
+                payload,
+            });
+        }
+        sessions.push(info);
+    }
+    if let Some(cache) = cache.as_mut() {
+        cache.put_batch("opencode", true, &pending_writes);
     }
     Ok(sessions)
 }
